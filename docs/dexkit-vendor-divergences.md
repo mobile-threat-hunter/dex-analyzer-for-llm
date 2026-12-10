@@ -14,7 +14,7 @@ dexllm's own code diverges from an AOSP/ART reference it re-implements; this one
 catalogs where the *vendored* tree diverges from the upstream it was copied from.
 
 Measured against the baseline, the vendored subset is **136 files: 125
-byte-identical, 11 modified, 0 added**, **+731 / -119 lines**.
+byte-identical, 11 modified, 0 added**, **+744 / -124 lines**.
 
 The line counts are `git diff --numstat` against the **baseline** tree — the same
 predicate the rest of this repo uses for a diffstat. (Measured against the fork
@@ -33,7 +33,7 @@ next to it.)
 | `Core/dexkit/include/dex_item.h` | 166 | 2 | 5 | 4 | 25 |
 | `Core/third_party/thread_helper/ThreadPool.h` | 149 | 40 | 3 | 3 | 9 |
 | `Core/dexkit/dexkit.cpp` | 168 | 22 | 8 | 6 | 9 |
-| `Core/third_party/slicer/reader.cc` | 24 | 0 | 1 | 1 | 4 |
+| `Core/third_party/slicer/reader.cc` | 37 | 5 | 3 | 3 | 10 |
 | `Core/dexkit/include/zip_archive.h` | 16 | 0 | 1 | 1 | 1 |
 | `Core/third_party/slicer/common.cc` | 13 | 10 | 2 | 1 | 1 |
 | `Core/CMakeLists.txt` | 7 | 1 | 1 | 1 | 1 |
@@ -51,7 +51,7 @@ rebased without colliding with upstream.
 
 | | meaning | entries |
 |---|---|---|
-| **U** | upstreamable — upstream still has the defect and would plausibly take the fix | D1 D2 D3 D4 D5 D6 D11 D13 D14 |
+| **U** | upstreamable — upstream still has the defect and would plausibly take the fix | D1 D2 D3 D4 D5 D6 D11 D13 D14 D15 |
 | **C** | converged and RETIRED — upstream reached the same behaviour independently and the local change has been dropped; the entry is kept because a deletion leaves nothing to find | D7 |
 | **P** | permanent — an extension hook or a product decision incompatible with upstream's goals | D8 D9 D10 |
 | **R** | reduction candidate — dexllm code that happens to live in the vendored tree and should move out; RETIRED once the move is taken | D12 |
@@ -62,13 +62,13 @@ allocation order and stable; they are not ordered by section.
 
 dexllm#65 estimated "roughly 29 of 54 [markers] are upstreamable bug fixes and 17
 are permanent divergence", i.e. that over half the debt could be given away. At
-this granularity the direction holds — 9 of 14 entries are **U** — but the
+this granularity the direction holds — 10 of 15 entries are **U** — but the
 largest single item by volume was neither: **D12 was 560 of `dex_item.cpp`'s
 2,011 lines, about 44% of everything this fork added**, and it was a *reduction*
 candidate, code that should leave the vendored tree rather than be sent upstream.
 An entry-weighted count and a line-weighted one point at different work — and
 the line-weighted one was right about where the debt was. **dexllm#80 took it**:
-the vendored delta is +731/-119 today and `dex_item.cpp` is 1,465 lines. Which
+the vendored delta was +731/-119 after it (+744/-124 since dexllm#148) and `dex_item.cpp` is 1,465 lines. Which
 file is now "largest" depends on the predicate and neither answer is dramatic:
 by ADDED lines `dex_item.cpp` still leads at 172 (`dexkit.cpp` 168,
 `dex_item.h` 166); by total CHURN it leads more clearly, 216 to 190. An earlier
@@ -77,7 +77,7 @@ predicate, and it was false under both.
 
 ## The marker convention, and exactly what it does not cover
 
-Every divergence is marked in-source with a `dexllm` comment — **74 marker lines
+Every divergence is marked in-source with a `dexllm` comment — **80 marker lines
 across all 11 files**, and the marker set and the divergent set are now equal in
 both directions (no pristine file carries one). The convention is **checked**
 rather than merely followed:
@@ -97,7 +97,7 @@ built this registry; both missing entries were found by review, not by the
 census.
 
 **At hunk granularity the convention is still incomplete, and the guard is
-file-granular: 40 divergent hunks, 33 marked, 7 not.** Those 7 are honest rather
+file-granular: 42 divergent hunks, 35 marked, 7 not.** Those 7 are honest rather
 than sloppy: **2 are pure deletions with no added line that could carry a marker**
 (D11's declaration and definition), and 5 are continuations of a divergence marked
 elsewhere in the same file (an `#include <stdexcept>` for D1; the two `Abort*`
@@ -279,6 +279,43 @@ is the guard.
   file-granularity limit at its smallest, and it is why this registry's
   completeness claim is stated as a limit rather than as a guarantee.
 
+### D15. The header check stops refusing shapes ART accepts (dexllm#148)
+
+- **Where:** `Core/third_party/slicer/reader.cc` `Reader::ValidateHeader`.
+- **Upstream:** `SLICER_CHECK_EQ(header_->data_size % 4, 0)`,
+  `SLICER_CHECK_GE(header_->map_off, header_->data_off)`,
+  `SLICER_CHECK_EQ(header_->link_size, 0)`, `SLICER_CHECK_EQ(header_->link_off, 0)`
+  and `SLICER_CHECK_EQ(header_->data_off % 4, 0)`, at the baseline and still at
+  upstream HEAD — and in AOSP's own `tools/dexter/slicer/reader.cc` (`:1014`,
+  `:1033`, `:1035-1037`).
+- **Divergence:** all five checks are removed.
+- **Why:** each refused a dex ART loads, after `VerifyDex` had called it valid,
+  so the whole load failed ("passed structural verification but could not be
+  parsed"). ART's `DexFileVerifier` range-checks the link section with alignment
+  0 and never reads it (`dex_file_verifier.cc:689`, `dex_file.h:144-145`
+  `// unused`); bounds the data section with alignment 0 (`:723-727`, "Unaligned,
+  spec doesn't talk about it"); and holds only the data SUBSECTIONS to the data
+  range (`CheckIntraDataSection`, `:2423-2430`) — the map list has its own case
+  (`:2510`), so a map list placed before the data is legal. A non-empty link
+  section is the realistic shape: bytes appended after the map list, covered by
+  both checksums, inert on a device and fatal to every slicer-based parser.
+- **The gate had to move with it.** `map_off >= data_off` was standing in for
+  an ART rule `VerifyDex` did not port, and two ART bounds were missing there:
+  the data-subsection START range (`:2427`) and the "should be after header"
+  lower bound (`:594-595`), which matters for a v41 slice. Both are ported in
+  `native/core_ext/dex_verifier.cpp` (not vendored), so the gate now refuses
+  exactly what ART refuses on these fields and the slicer needs none of them.
+  Only the subsection START is ported; the END bound (`:2439`) needs each item's
+  length, which the reference-driven port does not walk per map section. The
+  delta review found a third gate gap of the same family: `type_ids_size` and
+  `proto_ids_size` were capped at `0xFFFFFFFE` where ART (`:705`/`:710`) and the
+  slicer both cap at `0xFFFF`, so a 65536-type dex verified and could not load.
+  The gate's limit is ART's now.
+- **Nothing reads the relaxed fields.** Outside `ValidateHeader` the slicer
+  writes `link_*` only in its writer, uses `data_off` only as a boolean in
+  `dataPtr`'s (already inert) guard, and `data_size` only in a
+  `SLICER_WEAK_CHECK` that warns.
+
 ---
 
 ## C — converged with upstream
@@ -290,7 +327,7 @@ path-ownership pin in
 [`tests/test_vendor_baseline.py`](../tests/test_vendor_baseline.py). It is kept
 rather than deleted for the reason this whole registry exists — **a deletion
 leaves nothing to find**, so an id that simply vanished would leave a reader of
-`D1..D14` with a gap and no answer.
+`D1..D15` with a gap and no answer.
 
 ### D7. Method access flags are the raw dex bits — RETIRED (dexllm#81)
 
@@ -383,7 +420,7 @@ there would have been no way to *take* the convergence either, because
 An entry lands here when the code is dexllm's OWN and merely happens to live in
 the vendored tree. Its resolution is not a patch to upstream but a MOVE out, and
 once that is taken the entry is RETIRED for the same reason a converged one is:
-it names no live divergence, but deleting it would leave a gap in `D1..D14` with
+it names no live divergence, but deleting it would leave a gap in `D1..D15` with
 no answer.
 
 ### D12. The smali renderer and `EnumerateInvokeSites` — MOVED OUT (dexllm#80)
@@ -460,7 +497,7 @@ the vendored tree — is DONE.
 **dexllm#79, proposing the nine U entries upstream, is deliberately NOT being
 pursued** (user decision, 2026-09-06). That is the second half of its own
 closing condition — *submitted, or a recorded reason why not* — and this is the
-record. It also does not mean the nine are equivalent: **U** covers four
+record. (D15 was added after that decision, as dexllm#148; the decision covered nine entries and is not re-opened by a tenth.) It also does not mean the nine are equivalent: **U** covers four
 different kinds of change, and only five of the nine are unambiguous bug fixes
 (D2, D3, D6, D13, D14). D4 is a real defect whose fix here is a redesign
 upstream might spell differently; **D1 is a contract change rather than a bug**

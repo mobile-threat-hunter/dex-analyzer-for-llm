@@ -1035,7 +1035,10 @@ void Reader::ValidateHeader() {
       header_->header_size == dex::Header::kV40Size ||
       header_->header_size == dex::Header::kV41Size);
   SLICER_CHECK_EQ(header_->endian_tag, dex::kEndianConstant);
-  SLICER_CHECK_EQ(header_->data_size % 4, 0);
+  // dexllm: no `data_size % 4` check. ART's DexFileVerifier::CheckHeader bounds
+  // the data section with alignment 0 ("Unaligned, spec doesn't talk about it"),
+  // and nothing here addresses through data_size; VerifyDex bounds it as ART
+  // does. Rejecting it refused a dex ART loads (dexllm#148).
 
   // If the dex file is within container with other dex files,
   // adjust the base address to the start of the container.
@@ -1054,11 +1057,16 @@ void Reader::ValidateHeader() {
   SLICER_CHECK_EQ(header_->field_ids_off % 4, 0);
   SLICER_CHECK_EQ(header_->method_ids_off % 4, 0);
   SLICER_CHECK_EQ(header_->class_defs_off % 4, 0);
-  SLICER_CHECK_GE(header_->map_off, header_->data_off);
+  // dexllm: no `map_off >= data_off` check. ART does not hold the map list to
+  // the data range (its own case, dex_file_verifier.cc:2510), so a map list
+  // placed before the data loads on a device; VerifyDex ports the data range
+  // ART does check (CheckIntraDataSection). dexllm#148.
   SLICER_CHECK_LT(header_->map_off, size_);
-  SLICER_CHECK_EQ(header_->link_size, 0);
-  SLICER_CHECK_EQ(header_->link_off, 0);
-  SLICER_CHECK_EQ(header_->data_off % 4, 0);
+  // dexllm: no `link_size == 0` / `link_off == 0` / `data_off % 4` checks. ART
+  // range-checks the link section and never reads it (dex_file.h: `// unused`),
+  // and checks data_off with alignment 0; VerifyDex makes exactly those checks
+  // and nothing here reads link_* or addresses through data_off. Rejecting
+  // them refused dexes ART loads (dexllm#148).
   SLICER_CHECK_EQ(header_->map_off % 4, 0);
 
   // we seem to have .dex files with extra bytes at the end ...

@@ -106,6 +106,11 @@
 //
 // ── OUT OF SCOPE (stated so the boundary is discoverable, not a silent gap) ──
 //   * Instruction type/dataflow semantics — runtime method_verifier, not ported.
+//   * The END half of ART's CheckIntraDataSection (:2439): a data subsection
+//     whose items run past data_off + data_size. The START half (:2427) IS
+//     checked, in CheckMap (dexllm#148); the end needs each item's length, which
+//     this reference-driven port does not walk per map section. Accepting such a
+//     dex is ART-divergent in the permissive direction only.
 //   * call_site CONTENTS. This line used to read "not dereferenced by the core",
 //     which dexllm#67 made FALSE: modelling invoke-custom means the decompiler
 //     resolves `call_site_ids[N]` and walks the encoded_array it points at

@@ -716,14 +716,26 @@ def _v41_amplifier(tmp_path, pad_bytes: int, *, distinct_offsets: bool = False):
     body += bytearray(_V41_AMP_HEADER * n_slices)
     map_src = struct.unpack_from("<I", body, _MAP_OFF)[0]
     n_map = struct.unpack_from("<I", body, map_src)[0]
-    map_len = 4 + n_map * 12
     map_copies = []
+    mid_copy = mid_n = 0
     if distinct_offsets:
+        # Each extra slice must name only sections at or after its OWN header,
+        # as ART requires ("should be after header", :594-595; and the data
+        # subsections inside [header, container end], :2427). Until dexllm#148
+        # this craft copied slice 0's header verbatim, so every slice pointed at
+        # slice 0's tables BEFORE it — a shape ART refuses in CheckHeader, which
+        # the gate now refuses too, before the walk the budget guards. So each
+        # slice gets a header naming only one table (method_ids, a copy placed
+        # after every slice header, which the method_handle entries index), and
+        # a map of just header / method_handle / method_ids / map_list.
         while len(body) % 4:
             body += b"\x00"
+        mid_n, mid_off = struct.unpack_from("<II", body, 0x58)  # method_ids
+        mid_copy = len(body)
+        body += body[mid_off : mid_off + 8 * mid_n]
         for _k in range(n_slices):
             map_copies.append(len(body))
-            body += body[map_src : map_src + map_len]
+            body += bytearray(4 + 4 * 12)
     container = len(body)
 
     def point_map(at: int, sec: int, count: int) -> None:
@@ -752,7 +764,20 @@ def _v41_amplifier(tmp_path, pad_bytes: int, *, distinct_offsets: bool = False):
         struct.pack_into("<II", body, o + 112, container, o)
         if distinct_offsets:
             at = map_copies[k]
-            point_map(at, sec_off + 8 * (k + 1), per_slice)
+            items = sorted(
+                [
+                    (_METHOD_HANDLE, per_slice, sec_off + 8 * (k + 1)),
+                    (0x0000, 1, o),  # header
+                    (0x0005, mid_n, mid_copy),  # method_ids
+                    (0x1000, 1, at),  # map_list
+                ],
+                key=lambda it: it[2],
+            )
+            struct.pack_into("<I", body, at, len(items))
+            for i, (t, cnt, off) in enumerate(items):
+                struct.pack_into("<HHII", body, at + 4 + 12 * i, t, 0, cnt, off)
+            body[o + 0x38 : o + 0x70] = bytes(0x70 - 0x38)  # every id table, data
+            struct.pack_into("<II", body, o + 0x58, mid_n, mid_copy)  # method_ids
             struct.pack_into("<I", body, o + _MAP_OFF, at)
 
     path = tmp_path / f"v41_{pad_bytes}_{int(distinct_offsets)}.dex"

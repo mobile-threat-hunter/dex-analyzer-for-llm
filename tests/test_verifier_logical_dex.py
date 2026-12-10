@@ -204,36 +204,36 @@ def small_dex():
     return data
 
 
-def _parser_poison(dex: bytes) -> bytes:
-    """A dex `VerifyDex` ACCEPTS but the slicer's own reader rejects.
+def test_the_post_load_check_refuses_a_dex_the_core_could_not_parse():
+    """`AssertLoadedDexesWereVerified`, pinned at SOURCE level.
 
-    `link_size`/`link_off` are outside every check ART's structural verifier makes
-    beyond "the span is in the file", so the dex passes the gate — and the
-    `DexItem` constructor then throws inside `AddImage`'s ThreadPool lambda, where
-    the exception is SWALLOWED and a null `unique_ptr` is left in `dex_items`.
-    That null is what the core's search loops dereference.
+    The gate cannot promise that everything it accepts also PARSES, so the load
+    is re-checked: a `DexItem` constructor that throws inside `AddImage`'s
+    ThreadPool lambda has its exception SWALLOWED and leaves a null
+    `unique_ptr` in `dex_items`, which the core's search loops dereference. The
+    check turns that into a Python exception instead of a later SIGSEGV.
+
+    This was BEHAVIOURAL until dexllm#148, driven by a dex the gate accepted
+    and the slicer's `ValidateHeader` refused — first a non-empty link section,
+    then `map_off < data_off`, and #148's delta review found a third (a
+    65536-type dex: the gate capped type_ids at 0xFFFFFFFE, ART and the slicer
+    at 0xFFFF). Each was the gate and the parser disagreeing with ART, and #148
+    made each agree with ART. No known input reaches the null now — "known"
+    being 2,700 fuzzed header/map crafts plus every dex in the AOSP tree, not a
+    proof. A source pin cannot see a check that is present and
+    wrong; it is what is left when the defect it guards has no reproducer.
     """
-    b = bytearray(dex)
-    struct.pack_into("<II", b, 44, 4, 0x70)  # link_size = 4, link_off = 0x70
-    return bytes(b)
+    from test_arg_opcode_coverage import _strip_comments
 
-
-def test_a_dex_the_verifier_accepts_but_the_parser_rejects_is_refused(
-    small_dex, tmp_path
-):
-    """`AssertLoadedDexesWereVerified`, on its own. The gate cannot promise that
-    everything it accepts also PARSES — so the load is re-checked afterwards, and a
-    null `DexItem` becomes a Python exception instead of a later SIGSEGV."""
-    p = tmp_path / "poison.dex"
-    p.write_bytes(_parser_poison(small_dex))
-
-    rows = dexllm.verify(str(p))
-    assert rows[0]["valid"], (
-        "premise broken: the payload must PASS the verifier for this test to be "
-        "about the post-load check; pick another parser-only defect"
-    )
-    with pytest.raises(RuntimeError, match="could not be parsed"):
-        dexllm.DexKit(str(p))
+    src = _strip_comments((REPO_ROOT / "native/core_ext/dexkit_ext.cpp").read_text())
+    start = src.index("void DexKitExt::AssertLoadedDexesWereVerified(")
+    body = " ".join(src[start : src.index("\n}\n", start)].split())
+    assert "GetDexItem(static_cast<uint16_t>(i)) == nullptr" in body
+    assert "passed structural verification but could not be parsed" in body
+    assert "n != static_cast<int>(accepted)" in body
+    # ...and the constructor runs it: a check nobody calls guards nothing.
+    calls = " ".join(src.split()).count("AssertLoadedDexesWereVerified(accepted);")
+    assert calls >= 1
 
 
 def test_more_logical_dexes_than_the_core_can_address_are_refused(small_dex, tmp_path):
@@ -246,7 +246,7 @@ def test_more_logical_dexes_than_the_core_can_address_are_refused(small_dex, tmp
     if len(small_dex) * n > 128 * 1024 * 1024:
         pytest.skip("smallest corpus dex too large to build a 65537-dex image")
     img = tmp_path / "many.dex"
-    img.write_bytes(small_dex * (n - 1) + _parser_poison(small_dex))
+    img.write_bytes(small_dex * n)
 
     dk = dexllm.DexKit(str(img))
     assert dk.dex_count() == 65536
@@ -254,8 +254,7 @@ def test_more_logical_dexes_than_the_core_can_address_are_refused(small_dex, tmp
     assert len(rows) == n
     refused = [r for r in rows if not r["valid"]]
     assert len(refused) == 1 and "at most 65536" in refused[0]["reason"]
-    # the one that did not fit is the parser-poisoned tail, so nothing that could
-    # have produced a null DexItem was loaded
+    # the one that did not fit is the tail, refused before it reached the core
     dk.find_classes_by_name("a")
 
 

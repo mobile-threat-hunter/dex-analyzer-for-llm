@@ -144,6 +144,29 @@ bool IsDataSectionType(u2 type) {
     }
 }
 
+// The map types ART checks with CheckIntraDataSection (:2531-2541). Not the
+// same set as IsDataSectionType: the map list, call_site_id and method_handle
+// are data-section TYPES for CheckMap's alignment, but ART's intra pass routes
+// them elsewhere, so their offset is not held to the data range.
+bool IsDataSubsectionType(u2 type) {
+    switch (type) {
+        case kTypeListItem:
+        case kAnnotationSetRefList:
+        case kAnnotationSetItem:
+        case kClassDataItem:
+        case kCodeItem:
+        case kStringDataItem:
+        case kDebugInfoItem:
+        case kAnnotationItem:
+        case kEncodedArrayItem:
+        case kAnnotationsDirectoryItem:
+        case kHiddenapiClassData:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool IsAligned(u4 off, size_t align) {
     return align == 0 || (off & (align - 1)) == 0;
 }
@@ -363,6 +386,7 @@ private:
             }
             begin_ = image_ + base_off;
             size_ = header_->ContainerSize();
+            container_ = true;
         } else {
             begin_ = image_ + header_off_;
             size_ = std::min<size_t>(header_->file_size, avail_);
@@ -400,6 +424,15 @@ private:
         if (size == 0) {
             if (offset != 0) return Fail(std::string("Offset nonzero for empty ") + label);
             return true;
+        }
+        // ART :594-595 — "should be after header": the offset is compared with
+        // where THIS dex's header sits in the data range (PtrToOffset(header_)),
+        // which is 0 for a standalone dex and ContainerOff() for a v41 slice. Not
+        // the header's end, so a standalone dex's link section may cover the header
+        // (ART accepts that). Missing until dexllm#148: a v41 slice whose section
+        // started before its own header verified here and ART refused it.
+        if (offset < static_cast<size_t>(reinterpret_cast<const u1*>(header_) - begin_)) {
+            return Fail(std::string("Offset before header for ") + label);
         }
         if (size_ <= offset) return Fail(std::string("Offset past file for ") + label);
         if (size_ - offset < size) return Fail(std::string("Section past file for ") + label);
@@ -538,6 +571,7 @@ private:
     const u1* image_;      // the whole loaded image (a file, or one zip entry)
     size_t image_size_;
     size_t header_off_;    // where THIS logical dex's header sits in the image
+    bool container_ = false;  // a v41 slice: ComputeDataRange based begin_ at the container
     size_t avail_ = 0;     // image_size_ - header_off_ (ART CheckHeader's `size`)
     const u1* begin_ = nullptr;  // ART DataBegin() — the base every offset is off
     size_t size_ = 0;            // ART DataSize()  — and the bound for them
@@ -614,10 +648,15 @@ bool DexVerifier::CheckHeader() {
            CheckListSize(OffsetToPtr(header_->string_ids_off), header_->string_ids_size, sizeof(dex::StringId), "string-ids span") &&
            CheckValidOffsetAndSize(header_->type_ids_off, header_->type_ids_size, 4, "type-ids") &&
            CheckListSize(OffsetToPtr(header_->type_ids_off), header_->type_ids_size, sizeof(dex::TypeId), "type-ids span") &&
-           CheckSizeLimit(header_->type_ids_size, dex::kNoIndex - 1, "type-ids") &&
+           // ART :705/:710 cap both at kDexNoIndex16 (0xFFFF): a type/proto index
+           // is a u2 in the instruction stream. `dex::kNoIndex - 1` (0xFFFFFFFE) was
+           // the slicer's 32-bit sentinel, so a 65536-type dex verified here and
+           // was then refused by the slicer's own `type_ids_size < 65536` — valid
+           // to verify() and unloadable, the dexllm#148 shape (delta review).
+           CheckSizeLimit(header_->type_ids_size, 0xFFFF, "type-ids") &&
            CheckValidOffsetAndSize(header_->proto_ids_off, header_->proto_ids_size, 4, "proto-ids") &&
            CheckListSize(OffsetToPtr(header_->proto_ids_off), header_->proto_ids_size, sizeof(dex::ProtoId), "proto-ids span") &&
-           CheckSizeLimit(header_->proto_ids_size, dex::kNoIndex - 1, "proto-ids") &&
+           CheckSizeLimit(header_->proto_ids_size, 0xFFFF, "proto-ids") &&
            CheckValidOffsetAndSize(header_->field_ids_off, header_->field_ids_size, 4, "field-ids") &&
            CheckListSize(OffsetToPtr(header_->field_ids_off), header_->field_ids_size, sizeof(dex::FieldId), "field-ids span") &&
            CheckValidOffsetAndSize(header_->method_ids_off, header_->method_ids_size, 4, "method-ids") &&
@@ -649,6 +688,26 @@ bool DexVerifier::CheckMap() {
                             item->type == kDebugInfoItem || item->type == kAnnotationItem ||
                             item->type == kEncodedArrayItem) ? 1u : 4u;
             if (!IsAligned(item->offset, align)) return Fail("Misaligned map item");
+        }
+        // ART CheckIntraDataSection :2423-2430 (dexllm#148) — a data subsection
+        // must START inside the data range: [data_off, data_off + data_size] for a
+        // v35-40 dex, [this dex's header, end of container] for a v41 slice
+        // (`data_` at :731-733). Only the eleven types ART routes there (:2531-
+        // 2541): the map list has its own case (:2510) and method_handle /
+        // call_site_id go through CheckIntraSectionIterate, so a map list placed
+        // BEFORE the data is legal and ART loads it. Without this the slicer's
+        // own `map_off >= data_off` check was what stood in for it — and that one
+        // refused the map-first layout ART accepts. Only the START is ported: the
+        // END bound (:2439) needs each item's length, which this reference-driven
+        // port does not walk per map section; a section whose items run past
+        // data_end is still accepted here where ART rejects it.
+        if (IsDataSubsectionType(item->type)) {
+            const size_t hdr = static_cast<size_t>(reinterpret_cast<const u1*>(header_) - begin_);
+            const size_t data_start = container_ ? hdr : header_->data_off;
+            const size_t data_end = container_ ? size_ : size_t{header_->data_off} + header_->data_size;
+            if (item->offset < data_start || item->offset > data_end) {
+                return Fail("Bad offset for data subsection");
+            }
         }
         u4 bit = MapTypeToBitMask(item->type);
         if (bit == 0) return Fail("Unknown map section type");

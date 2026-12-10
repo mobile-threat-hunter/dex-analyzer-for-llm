@@ -114,6 +114,7 @@ _TREATMENT = {
     "D11": "U",
     "D13": "U",
     "D14": "U",
+    "D15": "U",
     "D7": "C",
     "D8": "P",
     "D9": "P",
@@ -147,7 +148,7 @@ _PATH_ENTRIES = {
     "Core/third_party/slicer/common.cc": frozenset({"D1"}),
     "Core/third_party/slicer/export/slicer/dex_format.h": frozenset({"D6"}),
     "Core/third_party/slicer/export/slicer/dex_ir.h": frozenset({"D6"}),
-    "Core/third_party/slicer/reader.cc": frozenset({"D6"}),
+    "Core/third_party/slicer/reader.cc": frozenset({"D6", "D15"}),
     "Core/third_party/thread_helper/ThreadPool.h": frozenset({"D3", "D10"}),
 }
 
@@ -276,7 +277,7 @@ _CENSUS = {
     "Core/dexkit/include/dex_item.h": (166, 2, 5, 4, 25),
     "Core/third_party/thread_helper/ThreadPool.h": (149, 40, 3, 3, 9),
     "Core/dexkit/dexkit.cpp": (168, 22, 8, 6, 9),
-    "Core/third_party/slicer/reader.cc": (24, 0, 1, 1, 4),
+    "Core/third_party/slicer/reader.cc": (37, 5, 3, 3, 10),
     "Core/third_party/slicer/common.cc": (13, 10, 2, 1, 1),
     "Core/dexkit/include/zip_archive.h": (16, 0, 1, 1, 1),
     "Core/CMakeLists.txt": (7, 1, 1, 1, 1),
@@ -531,7 +532,7 @@ def test_the_catalogue_publishes_the_numbers_it_measures() -> None:
     assert added == 0
     # The line totals come from the BASELINE tree, which is not in this repo,
     # so they are pinned rather than recomputed -- with the predicate stated.
-    assert "**+731 / -119 lines**" in text
+    assert "**+744 / -124 lines**" in text
     assert "git diff --numstat" in text
 
 
