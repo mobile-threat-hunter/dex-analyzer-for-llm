@@ -45,8 +45,9 @@ def add_dumped_dexes(
             original winning (dumps only add classes the apk lacks).
         lenient: When True (default), skip instruction-operand checks so a
             partially-decrypted dump — valid structure, garbage method bodies —
-            still loads, exactly as ART loads it, and accept value strings out of
-            order (ART rejects that; reported in ``art_deviations``, dexllm#112).
+            still loads, exactly as ART loads it, and accept a post-build string
+            edit -- an unsorted string table, a stale UTF-16 length (ART rejects
+            both; reported in ``art_deviations``, dexllm#112).
 
     Returns:
         A new ``DexKit`` over the combined, ordered source set, in the original

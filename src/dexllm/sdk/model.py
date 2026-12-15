@@ -72,8 +72,8 @@ class DexVerifyStatus:
     (dexllm#26).
 
     ``art_deviations`` (dexllm#112) lists what a ``lenient`` verify accepted
-    that ART's DexFileVerifier rejects — e.g. value strings out of order after
-    a post-build string swap. ``valid`` says the dex is safe to ANALYSE; a
+    that ART's DexFileVerifier rejects — e.g. an unsorted string table or a
+    stale UTF-16 length after a post-build string edit. ``valid`` says the dex is safe to ANALYSE; a
     non-empty ``art_deviations`` says it is not one ART would load. Empty for a
     rejected dex; for a strict verify it can hold only a header-checksum
     mismatch, which ART checks on open and the gate does not (dexllm#120).

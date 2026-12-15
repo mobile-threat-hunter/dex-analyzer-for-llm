@@ -7,8 +7,9 @@ what a packer's runtime-dumped, partially-decrypted dex looks like (only the
 currently-executing methods are decrypted), and exactly what ART loads — it defers
 instruction validity to the runtime method_verifier, which packers skip. Header,
 ids, and code_item BOUNDS are still verified. See [[project-packer-analysis-direction]].
-Since dexllm#112 lenient ALSO accepts value strings out of order (ART rejects that);
-see tests/test_unsorted_value_strings.py.
+Since dexllm#112 lenient ALSO accepts a post-build string edit -- an unsorted
+string table, a stale UTF-16 length (ART rejects both); see
+tests/test_unsorted_value_strings.py.
 """
 
 import glob

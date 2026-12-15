@@ -147,7 +147,7 @@ def dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "session_note": (
                 "opened with lenient=True after strict verification refused it: "
                 f"{note}. Lenient skips instruction-operand checks and accepts "
-                "value strings out of order; verify_report shows each dex, and a "
+                "a post-build string edit; verify_report shows each dex, and a "
                 "non-empty art_deviations names what ART would reject."
             ),
         }

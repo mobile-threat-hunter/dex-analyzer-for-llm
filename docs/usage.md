@@ -81,7 +81,7 @@ For a loadable source the result is byte-identical to `dk.verify_report()`.
 ```python
 dexllm.verify("/path/to/suspect")     # per-dex, no load, no raise
 # → [{'dex_id': 0, 'name': 'classes.dex', 'valid': True, 'reason': '', 'source': 'app.apk', 'art_deviations': [], 'art_open': True}]
-dexllm.verify("broken.dex", lenient=True)   # skip VerifyInsns; accept + report unsorted value strings
+dexllm.verify("broken.dex", lenient=True)   # skip VerifyInsns; accept + report a post-build string edit
 ```
 
 A container whose every dex fails verification raises at construction (but
@@ -149,8 +149,8 @@ dk.decompile_class("Lcom/evil/RealC2;")        # the real body
 Defaults: `prefer=True` (dumps loaded first → win collisions) and `lenient=True`
 (skip instruction-operand checks, so a *partially*-decrypted dump, with valid
 structure but garbage method bodies, still loads, exactly as ART loads it;
-header/structure/bounds are still verified. Lenient also accepts VALUE strings out
-of order — ART rejects that — and reports it in `verify_report()`'s
+header/structure/bounds are still verified. Lenient also accepts a post-build string
+edit — an unsorted string table, a stale UTF-16 length; ART rejects both — and reports it in `verify_report()`'s
 `art_deviations`, dexllm#112). It
 returns a fresh `DexKit` (a clean rebuild, consistent caches) — keep the new handle.
 

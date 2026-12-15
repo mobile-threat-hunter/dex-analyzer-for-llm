@@ -262,15 +262,19 @@ struct DexVerifyResult {
 // `check_insns` (default true) selects the STRICT pass, which is ART's verdict
 // plus the ONE deliberate addition: VerifyInsns (instruction-operand bounds),
 // which ART's *structural* DexFileVerifier does not do. false selects the
-// LENIENT pass, which differs in two ways:
+// LENIENT pass, which differs in three ways:
 //   - VerifyInsns is skipped, so a structurally-valid dex whose method bodies are
 //     garbage loads — e.g. a runtime-dumped, partially-decrypted dex from a
 //     packer. ART loads such a dex too (it defers instruction validity to the
 //     runtime method_verifier, which packers skip).
-//   - VALUE strings out of order are accepted (dexllm#112) — ART REJECTS this —
-//     when the identifier strings stay ordered and "" stays at index 0; see
-//     AcceptUnsortedValueStrings. It is reported in `art_deviations`.
-// No header / structure / bounds check is relaxed by either.
+//   - an unsorted string table is accepted (dexllm#112) — ART REJECTS this —
+//     when the identifier strings stay content-unique and "" stays at index 0;
+//     see AcceptUnsortedStrings. It is reported in `art_deviations`.
+//   - a string whose utf16_size disagrees with its content is accepted — ART
+//     REJECTS this too — because no reader consults that field (all read to the
+//     NUL, which is still bounded and the MUTF-8 still validated). Reported in
+//     `art_deviations`.
+// No header / structure / bounds check is relaxed by any of them.
 // Per-IMAGE scratch, threaded across the slices of ONE image by
 // ClassifyImageSlices (its only caller). It exists for one reason, and dexllm#59
 // learned it the hard way: a v41 CONTAINER is verified once PER SLICE, with

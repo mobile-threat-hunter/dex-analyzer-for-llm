@@ -8,8 +8,9 @@
 //                        CheckIntraCodeItem :1726) + VerifyInsns (see below)
 //   CheckInterSection  — IMPLEMENTED  (ART :3477) — id ordering/uniqueness +
 //                        descriptor syntax + class_def semantics
-// The lenient pass ALSO tolerates value strings out of order (dexllm#112, which
-// ART rejects; see AcceptUnsortedValueStrings and `art_deviations`).
+// The lenient pass ALSO tolerates an unsorted string table and a string whose
+// utf16_size is wrong (dexllm#112; ART rejects both — see AcceptUnsortedStrings,
+// VerifyMutf8 and `art_deviations`).
 // VerifyInsns is the ONE deliberate non-port: instruction-operand bounds anchored
 // to the Dalvik bytecode spec via slicer VerifyFlags, NOT ART dex_file_verifier
 // (which omits per-insn checks — those are the runtime method_verifier). Full
@@ -26,6 +27,7 @@
 
 #include <cstring>
 #include <exception>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -486,7 +488,7 @@ private:
 
     bool CheckIntraSection();  // ART :2450
     bool CheckInterSection();  // ART :3477
-    bool AcceptUnsortedValueStrings(u4 out_of_order);  // dexllm#112
+    bool AcceptUnsortedStrings(u4 out_of_order);  // dexllm#112
     // ART CheckIntraMethodHandleItem :1492 — fused into CheckMap for the same
     // reason the annotations subtree fused into CheckIntraSection (dexllm#56):
     // ART reaches it by ITERATING the map's sections, and this port has no such
@@ -576,8 +578,10 @@ private:
     const u1* begin_ = nullptr;  // ART DataBegin() — the base every offset is off
     size_t size_ = 0;            // ART DataSize()  — and the bound for them
     // false = the LENIENT pass: skip VerifyInsns (ART's structural verifier has
-    // no such check), and accept VALUE strings out of order (dexllm#112, which
-    // ART rejects — recorded in art_deviations_). Every other check is ART's.
+    // no such check), accept an unsorted string table whose identifier strings
+    // are still content-unique (dexllm#112) and a string whose
+    // utf16_size disagrees with its content — both of which ART
+    // rejects, recorded in art_deviations_. Every other check is ART's.
     bool check_insns_ = true;
     VerifyImageState owned_state_;  // used when the caller threads none
     VerifyImageState* img_state_;   // per-IMAGE scratch (dexllm#59)
@@ -586,6 +590,7 @@ private:
     // What a LENIENT pass accepted that ART's DexFileVerifier rejects (dexllm#112).
     // Never written by a strict pass, so a strict verdict stays ART's verdict.
     std::vector<std::string> art_deviations_;
+    u4 utf16_len_mismatches_ = 0;  // counted by a lenient pass only
     // ART's NumMethodHandles() (dex_file.cc :290, zero-inited at :159) — the
     // map's method_handle count, carried forward by CheckMap so
     // VerifyEncodedValue's 0x16 arm can bound its index (ART :1212). 0 means the
@@ -919,7 +924,8 @@ bool DexVerifier::VerifyMethodHandleSection(u4 off, u4 count) {
 // CANONICAL — the encoded NUL `C0 80` is the single legal below-0x80 form, and
 // every other overlong is rejected as ART's "Illegal representation" (:1897,
 // :1922). Each sequence is one UTF-16 code unit; count must equal utf16_len;
-// NUL terminator within image.
+// NUL terminator within image. A LENIENT pass counts a length mismatch instead
+// of failing (reported in art_deviations_).
 bool DexVerifier::VerifyMutf8(const u1* p, u4 utf16_len) {
     const u1* end = EndOfFile();
     u4 units = 0;
@@ -969,7 +975,18 @@ bool DexVerifier::VerifyMutf8(const u1* p, u4 utf16_len) {
         }
         ++units;
     }
-    if (units != utf16_len) return Fail("string_data length mismatch");
+    if (units != utf16_len) {
+        // ART fails here (:1860 / :1938). No reader in this stack consults
+        // utf16_size: DexKit's InitBaseCache and slicer's GetStringMUTF8 /
+        // ParseString skip the uleb and read to the NUL, and core_ext /
+        // dad_cpp only see the strings InitBaseCache produced. The loop above
+        // found that NUL inside the image with every sequence well-formed, so
+        // a LENIENT pass (dexllm#112's mode) accepts the mismatch and reports
+        // it — the shape of a post-build string edit that left the length
+        // field alone.
+        if (check_insns_) return Fail("string_data length mismatch");
+        ++utf16_len_mismatches_;
+    }
     return true;
 }
 
@@ -1618,6 +1635,13 @@ bool DexVerifier::CheckIntraSection() {
             return false;
         }
     }
+    if (utf16_len_mismatches_ != 0) {  // counted by a lenient pass only
+        art_deviations_.push_back(
+            "string_data: " + std::to_string(utf16_len_mismatches_) +
+            (utf16_len_mismatches_ == 1 ? " string_ids entry" : " string_ids entries") +
+            " whose utf16_size disagrees with the content; ART's "
+            "DexFileVerifier rejects this dex");
+    }
     // type_id.descriptor_idx
     for (u4 i = 0; i < type_count; ++i) {
         if (TableAt<dex::TypeId>(header_->type_ids_off, i)->descriptor_idx >= string_count) {
@@ -1681,17 +1705,22 @@ bool DexVerifier::CheckIntraSection() {
 // dad_cpp searches it — every string is reached by INDEX). What the readers DO
 // rely on is narrower, and it is exactly what this accepts on:
 //   I1  the strings used as IDENTIFIERS — type descriptors, proto shorty,
-//       field / method names — are strictly ordered AMONG THEMSELVES, hence
-//       content-unique: `type_ids_map`, DexKit's `class_declare_dex_map`,
-//       core_ext's `type_to_idx`, slicer `FindClassIndex` and the dexllm#108
-//       single-dex fast path all key on that content;
+//       field / method names — are CONTENT-UNIQUE among themselves:
+//       `type_ids_map`, DexKit's `class_declare_dex_map`, core_ext's
+//       `type_to_idx`, slicer `FindClassIndex` and the dexllm#108 single-dex
+//       fast path all key on that content. dexllm#112 first required them
+//       strictly ORDERED, which implies uniqueness but asks for more than any
+//       reader uses; a post-build edit that renames a type in place
+//       (`Telephony$Sms` -> `Messaging$Sms`) leaves them unique and unordered.
+//       Byte equality is content equality here: CheckIntraSection rejected
+//       every non-canonical MUTF-8 sequence.
 //   I3  the empty string occurs only at index 0, where DexKit's
 //       `empty_string_id` looks for it (the `""` Equal search).
 // A VALUE string (const-string, encoded value, annotation element, source
 // file, …) may then sit anywhere and repeat — the shape of a post-build string
-// swap that did not re-sort the table. Anything else keeps ART's failure.
+// edit that did not re-sort the table. Anything else keeps ART's failure.
 // Every index read here was bounded in CheckIntraSection.
-bool DexVerifier::AcceptUnsortedValueStrings(u4 out_of_order) {
+bool DexVerifier::AcceptUnsortedStrings(u4 out_of_order) {
     const u4 n = header_->string_ids_size;
     std::vector<bool> ident(n, false);
     for (u4 i = 0; i < header_->type_ids_size; ++i)
@@ -1702,13 +1731,16 @@ bool DexVerifier::AcceptUnsortedValueStrings(u4 out_of_order) {
         ident[TableAt<dex::FieldId>(header_->field_ids_off, i)->name_idx] = true;
     for (u4 i = 0; i < header_->method_ids_size; ++i)
         ident[TableAt<dex::MethodId>(header_->method_ids_off, i)->name_idx] = true;
+    std::unordered_set<std::string_view> seen;
+    bool ident_ordered = true;
     u4 prev = n;  // none yet
     for (u4 i = 0; i < n; ++i) {
         if (i != 0 && StringContent(i)[0] == '\0') return false;  // I3
         if (!ident[i]) continue;
+        if (!seen.emplace(StringContent(i)).second) return false;  // I1
         if (prev != n && CompareModifiedUtf8ToModifiedUtf8AsUtf16CodePointValues(
                              StringContent(prev), StringContent(i)) >= 0) {
-            return false;  // I1
+            ident_ordered = false;
         }
         prev = i;
     }
@@ -1716,9 +1748,12 @@ bool DexVerifier::AcceptUnsortedValueStrings(u4 out_of_order) {
     // which is what ART's loop tests — not a count of strings.
     art_deviations_.push_back(
         "string_ids: " + std::to_string(out_of_order) +
-        " adjacent pair(s) out of order or duplicated among value strings "
-        "(identifier strings are ordered); ART's DexFileVerifier rejects this "
-        "dex");
+        (ident_ordered
+             ? " adjacent pair(s) out of order or duplicated among value "
+               "strings (identifier strings are ordered)"
+             : " adjacent pair(s) out of order, identifier strings among them "
+               "(identifier strings are unique)") +
+        "; ART's DexFileVerifier rejects this dex");
     return true;
 }
 
@@ -1732,7 +1767,7 @@ bool DexVerifier::CheckInterSection() {
             ++out_of_order;
         }
     }
-    if (out_of_order != 0 && !AcceptUnsortedValueStrings(out_of_order)) {
+    if (out_of_order != 0 && !AcceptUnsortedStrings(out_of_order)) {
         return Fail("Out-of-order string_ids");
     }
     // type_ids: per-item descriptor syntax (ART CheckInterTypeIdItem :2735), then

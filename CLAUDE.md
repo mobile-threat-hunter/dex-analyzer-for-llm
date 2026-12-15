@@ -1309,9 +1309,11 @@ table), so the strict verdict stays ART's.
 
 **This stack never binary-searches strings** (grep, confirmed by both
 reviewers); its readers rely on two narrower facts, and the lenient pass accepts
-on exactly those (`AcceptUnsortedValueStrings`, [dex_verifier.cpp](native/core_ext/dex_verifier.cpp)):
+on exactly those (`AcceptUnsortedValueStrings`, since renamed
+`AcceptUnsortedStrings`, [dex_verifier.cpp](native/core_ext/dex_verifier.cpp)):
 **I1** the strings used as IDENTIFIERS — type descriptors, proto shorty, field /
-method names — are strictly ordered among themselves (so content-unique, which
+method names — are strictly ordered among themselves (relaxed to UNIQUE by the
+post-build string-edit section below; uniqueness is the property, which
 `type_ids_map`, `class_declare_dex_map`, core_ext `type_to_idx`, slicer
 `FindClassIndex` and the dexllm#108 fast path key on); **I3** `""` occurs only
 at index 0 (DexKit's `empty_string_id`). Otherwise ART's failure stands. Decided
@@ -1345,6 +1347,93 @@ acceptance logic; both found the fallback blind to a multidex APK whose
 `classes.dex` alone fails (a strict load does not raise there — dexllm#25) and
 I1's strictness unguarded; both fixed. Full record: the dexllm#112 section of
 [docs/hack-gate.md](docs/hack-gate.md).
+
+### Lenient also accepts a post-build string EDIT — stale UTF-16 lengths and renamed identifiers (2026-12-15)
+
+A real banking-trojan `classes.dex` (dex 038, 4.97 MB, `Lorg/main/m12/…`) was
+refused strict AND lenient with `string_data length mismatch`, so nothing in it
+could be analysed. Someone had rewritten its strings after the build, without
+redoing any of the bookkeeping:
+
+* **52 strings** had their TEXT changed and their `utf16_size` uleb left alone
+  (`APPSVCSR` declared 4 units, a 682-unit HTML page declared 690), the same
+  width, so no offset moved;
+* **45 adjacent `string_ids` pairs** are out of order, and unlike dexllm#112's
+  sample some of them are IDENTIFIERS — framework types renamed in place
+  (`Landroid/provider/Telephony$Sms$Inbox;` -> `…/Messaging$Sms$Inbox;`), app
+  activities, member names;
+* the header checksums are stale (dexllm#120 already reports that).
+
+**ART rejects both** — `CheckIntraStringDataItem` (`:1860` shorter, `:1938`
+longer) and `CheckInterStringIdItem` (`:2720`) — so the strict verdict is
+unchanged and `art_open` stays False. **User decision: relax BOTH under
+`lenient`**, the dexllm#112 posture, each reported in `art_deviations`:
+
+1. **`utf16_size` mismatch** (`VerifyMutf8`): no reader consults that field.
+   DexKit's `InitBaseCache` and slicer's `GetStringMUTF8` / `ParseString` skip
+   the uleb and read to the NUL; core_ext and dad_cpp only see the strings
+   `InitBaseCache` produced. What the loop still requires — a NUL inside the
+   image, every sequence well-formed and canonical — is what the readers DO
+   depend on, and a malformed sequence and a string with no NUL inside the image still fail in both modes, and a dex carrying both deviations reports them in order (`string_data` before `string_ids`).
+2. **I1 relaxed from ORDERED to UNIQUE** (`AcceptUnsortedValueStrings` ->
+   `AcceptUnsortedStrings`). #112 required identifier strings to be strictly
+   ordered among themselves; every content-keyed reader (`type_ids_map`,
+   `class_declare_dex_map`, core_ext `type_to_idx`, slicer `FindClassIndex`, the
+   dexllm#108 fast path) needs only that they are content-UNIQUE, which order
+   implied and asked more than. Byte equality is content equality because
+   non-canonical MUTF-8 is rejected first. The sample's 21,116 identifier
+   strings carry 0 duplicate contents. I3 (`""` only at index 0) is unchanged.
+   The deviation message says which shape it saw: `(identifier strings are
+   ordered)` for #112's value-only case, `(identifier strings are unique)` when
+   identifiers moved.
+
+**Measured (a/b OFF = v0.36.0 `c8358cc9`, bit-reproduced from HEAD's sources,
+vs ON, SAME script):** 124 sources — the bundled corpus, every
+committed fixture, `art/test/dexdump`, `tools/dexter/testdata`, all four ART
+fuzzer corpora and the uploaded samples — x {strict, lenient} verify rows =
+**1 record changed**: this sample's lenient row, rejected -> valid with three
+deviations (52 stale lengths, 45 order breaks with identifiers among them, the
+checksum). **No strict verdict moved anywhere.** The sample loads leniently with
+5,959 classes and 0 `DECOMPILE ERROR`. Re-captured on the shipped
+`.so` `91801ffc` after the review fixes: the same single record. parity
+**29/29**, pytest **2582 passed / 24 skipped**, TRUE corpus-less (`test_apk`
+moved aside, restore asserted) **2128 / 478 / 0**, narrowed to
+`tests/data/multidex.apk` **2444 / 162**, sweep 21,374-class 0-crash GATE: PASS,
+determinism 3 `PYTHONHASHSEED`s -> one digest (the sample included), lint trio
+clean. Harness `~/Project/stredit-eval`.
+
+**Guards:** [tests/test_unsorted_value_strings.py](tests/test_unsorted_value_strings.py)
+(29). #112's `test_an_identifier_out_of_order_is_still_rejected` is INVERTED to
+`…_but_unique_is_accepted` (and asserts each field now reads the swapped NAME by
+index); its per-role "moved out of order" craft became a per-role DUPLICATE
+craft (a role missing from the identifier set lets exactly that duplicate
+through — `shorty` pairs with `V`, which is also a type, so only the shorty
+role catches it); four `utf16_size` crafts (a value string longer and shorter,
+a field name, a type descriptor) must be rejected strict with ART's reason and
+accepted lenient with every view equal to the unmodified fixture; and a
+malformed sequence still fails in both modes. **11 mutants, each BUILT with a
+distinct `.so` md5, control asserted after: all killed** — strict accepting a
+mismatch, lenient failing on one, the deviation never reported, I1 back to
+order, uniqueness removed, each of the four roles dropped from the identifier
+set, I3 removed, and the deviation message fixed to the ordered wording.
+
+**Two reviewers, 0 defects in the change.** The adversarial one ran 320 fuzzed
+crafts (identifier-pointer swaps, arbitrary `string_ids` swaps, in-place uleb
+rewrites, combinations) through verify / load / every decompile, smali and AST
+view / caches / xref / IOC / components, each in a subprocess judged by EXIT
+STATUS: 0 non-zero exits, 0 timeouts, 0 `DECOMPILE ERROR`. Both re-derived that
+no reader consults `utf16_size` or searches strings by content (the only
+`lower_bound` sites are an SDK table, v41 slice offsets, instruction offsets and
+CFG starts). Their findings, all fixed here: ten mirrors still describing
+"value strings out of order", a guard that claimed to cover the missing-NUL case
+and did not, no craft pinning the order of the two deviations, and the
+deviation counting `string_ids` ENTRIES while saying "strings" (two ids aliasing
+one bad item count twice — now worded as entries). **Recorded, not fixed:** a
+renamed framework type no longer matches the capability catalog, the
+permission-API join or the SDK member table (input property, now stated in
+`docs/api.md`); and slicer's `HashTable::Insert` `assert`s a string is new, so a
+DEBUG build (the ASan recipe) could abort on a duplicated VALUE string — the
+shape #112 already accepted; release builds define `NDEBUG`.
 
 ### The text Writer ports DAD's follow-less `if` and switch `default` (dexllm#113, 2026-10-16)
 
@@ -5987,7 +6076,7 @@ rather than merely extended.
 
 Exposed via `dexllm.DexKit(apk_path)`. The constructor identifies the file **by content, not extension** — a `dex\n` magic loads as a bare `.dex` via the core's `AddImage`; otherwise it must prove out as a real zip/apk container (PK signature + parseable central directory via `ZipArchive::Open`) and carry at least one sequential `classes*.dex`. A disguised `.apk` (renamed, wrong, or absent extension) therefore still loads; a non-dex/non-zip file or a zip with no `classes*.dex` now raises a clear `std::runtime_error` (the error reports whether `AndroidManifest.xml` was present) instead of the old silent 0-dex load. Detection lives in `DexKitExt::DexKitExt` ([dexkit_ext.cpp](native/core_ext/dexkit_ext.cpp)). Arg name stays `apk_path` for backward compatibility.
 
-**Multi-source / packer-unpack load.** `DexKit(sources: list[str], lenient=False)` loads several sources (each a `.dex` or zip/apk) **in order** — earlier sources get lower dex_ids, so first-wins prefers them. List a runtime-decrypted/dumped dex BEFORE the original apk to make the unpacked class win a collision (mirrors ART, where the packer orders the decrypted dex first). `lenient=True` runs the verifier in **ART-structural-equivalent** mode (`VerifyDex(..., check_insns=false)` — skips `VerifyInsns`, the one part beyond ART's structural `DexFileVerifier`) so a *partially*-decrypted dump (valid structure, garbage method bodies) still loads, exactly as ART loads it; header/ids/code_item bounds stay verified. **Since dexllm#112 lenient also accepts VALUE strings out of order**, which ART rejects, and reports it per dex in `art_deviations` — so it is no longer "ART-structural-equivalent"; the statements in older sections that `check_insns_` gates ONLY `VerifyInsns` are as of before #112 (see its section). A **concatenated** dump (several dexes in one file — what unpackers actually produce) is verified per LOGICAL dex, and the ones that verify still load even when a sibling is rejected (dexllm#25); `lenient` was the mode that walked straight into that hole. **Lenient memory-safety:** skipping `VerifyInsns` lets unvalidated instruction operands reach the core's cross-ref collectors, so those bound each operand index at the source ([dex_item.cpp](vendor/dexkit_core/Core/dexkit/dex_item.cpp) `InitBaseCache` / `GetUsingStringsFromCode`; a third, `GetInvokeMethodsFromCode`, was bounded by the same pass and turned out to be dead code — deleted in dexllm#61): an out-of-range `const-string` string index, `iget/sget` field index, or `invoke-*` method index is dropped so `method_using_string_ids` / `method_using_field_ids` / `method_invoking_ids` never feed an OOB id into the load-time cross-ref maps (`field_get/put_method_ids`, `method_caller_ids`) or the L7 matchers — without this a crafted dump OOB-read the string pool (SEGV on a 32-bit `const-string/jumbo` index) or OOB-indexed the caller maps at load. The decompile path was already safe (snapshot `ResolveConstRef` + adapter getters bound-check); this extends the guarantee to `list_value_strings` / L7 search / IOC-xref / `dangerous_*`. A second-pass review also bounded `BuildMethodDescriptor` in [dexkit_ext.cpp](native/core_ext/dexkit_ext.cpp) (it OOB-read `MethodIds()` for a `resolve_call_args` `ResolvedArg` whose `method_idx` is a raw `invoke` operand — its sibling `BuildFieldDescriptor` already had the guard). Bounds are no-ops on strict-verified input. (Session adversarial-review finding; regression `test_lenient_oob_operand_does_not_crash` in [tests/test_lenient_verify.py](tests/test_lenient_verify.py) exercises `list_value_strings` / `find_methods_using_strings` / `decompile` / `resolve_call_args` / `extract_iocs` on crafted OOB-operand dumps.) `dexllm.add_dumped_dexes(dk, dumps, prefer=True, lenient=True)` ([packer.py](src/dexllm/packer.py)) is the "re-analyze after dumping" verb — returns a fresh `DexKit` over `dumps + dk.sources()` (clean rebuild → consistent caches). Both constructors share `CollectSource` (per-source probe + VerifyDex + collect). The constructor refactor and these knobs are the packer-analysis scaffold ([[project-packer-analysis-direction]]); `detect_packer` (attachBaseContext + unpacker-API signals) is the next step.
+**Multi-source / packer-unpack load.** `DexKit(sources: list[str], lenient=False)` loads several sources (each a `.dex` or zip/apk) **in order** — earlier sources get lower dex_ids, so first-wins prefers them. List a runtime-decrypted/dumped dex BEFORE the original apk to make the unpacked class win a collision (mirrors ART, where the packer orders the decrypted dex first). `lenient=True` runs the verifier in **ART-structural-equivalent** mode (`VerifyDex(..., check_insns=false)` — skips `VerifyInsns`, the one part beyond ART's structural `DexFileVerifier`) so a *partially*-decrypted dump (valid structure, garbage method bodies) still loads, exactly as ART loads it; header/ids/code_item bounds stay verified. **Since dexllm#112 lenient also accepts a post-build string edit** (an unsorted string table whose identifiers stay unique, and — since 2026-12-15 — a stale `utf16_size`), which ART rejects, and reports it per dex in `art_deviations` — so it is no longer "ART-structural-equivalent"; the statements in older sections that `check_insns_` gates ONLY `VerifyInsns` are as of before #112 (see its section). A **concatenated** dump (several dexes in one file — what unpackers actually produce) is verified per LOGICAL dex, and the ones that verify still load even when a sibling is rejected (dexllm#25); `lenient` was the mode that walked straight into that hole. **Lenient memory-safety:** skipping `VerifyInsns` lets unvalidated instruction operands reach the core's cross-ref collectors, so those bound each operand index at the source ([dex_item.cpp](vendor/dexkit_core/Core/dexkit/dex_item.cpp) `InitBaseCache` / `GetUsingStringsFromCode`; a third, `GetInvokeMethodsFromCode`, was bounded by the same pass and turned out to be dead code — deleted in dexllm#61): an out-of-range `const-string` string index, `iget/sget` field index, or `invoke-*` method index is dropped so `method_using_string_ids` / `method_using_field_ids` / `method_invoking_ids` never feed an OOB id into the load-time cross-ref maps (`field_get/put_method_ids`, `method_caller_ids`) or the L7 matchers — without this a crafted dump OOB-read the string pool (SEGV on a 32-bit `const-string/jumbo` index) or OOB-indexed the caller maps at load. The decompile path was already safe (snapshot `ResolveConstRef` + adapter getters bound-check); this extends the guarantee to `list_value_strings` / L7 search / IOC-xref / `dangerous_*`. A second-pass review also bounded `BuildMethodDescriptor` in [dexkit_ext.cpp](native/core_ext/dexkit_ext.cpp) (it OOB-read `MethodIds()` for a `resolve_call_args` `ResolvedArg` whose `method_idx` is a raw `invoke` operand — its sibling `BuildFieldDescriptor` already had the guard). Bounds are no-ops on strict-verified input. (Session adversarial-review finding; regression `test_lenient_oob_operand_does_not_crash` in [tests/test_lenient_verify.py](tests/test_lenient_verify.py) exercises `list_value_strings` / `find_methods_using_strings` / `decompile` / `resolve_call_args` / `extract_iocs` on crafted OOB-operand dumps.) `dexllm.add_dumped_dexes(dk, dumps, prefer=True, lenient=True)` ([packer.py](src/dexllm/packer.py)) is the "re-analyze after dumping" verb — returns a fresh `DexKit` over `dumps + dk.sources()` (clean rebuild → consistent caches). Both constructors share `CollectSource` (per-source probe + VerifyDex + collect). The constructor refactor and these knobs are the packer-analysis scaffold ([[project-packer-analysis-direction]]); `detect_packer` (attachBaseContext + unpacker-API signals) is the next step.
 
 `dexllm.identify(path)` is the load-free probe behind the same logic — returns `{format: "dex"|"zip"|"unknown", is_apk, has_manifest, dex_count, source}` without constructing a `DexKit` (`source` echoes the path, so a probe result can say what it describes — dexllm#26's lesson, and what lets `dk.source_info()` reuse the shape). Use it to pre-filter resources-only containers (0-dex) before loading, e.g. in sweep harnesses (`dexkit_ext.cpp::Identify`, bound in [module.cpp](native/binding/module.cpp)).
 

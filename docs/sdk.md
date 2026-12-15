@@ -67,8 +67,8 @@ fields are `tuple`s; `Mapping` fields are read-only views. See
   `name` is the entry name for a zip member but the file path for a bare `.dex`, so
   `source` — the path handed to the session — is what identifies it (dexllm#26).
   `art_deviations` (dexllm#112) lists what a `lenient` verify accepted that ART's
-  DexFileVerifier rejects (value strings out of order after a post-build string
-  swap) — and, in either mode, a header checksum ART would refuse on open
+  DexFileVerifier rejects (an unsorted string table or a stale UTF-16 length
+  after a post-build string edit) — and, in either mode, a header checksum ART would refuse on open
   (dexllm#120); empty for a rejected dex. `art_open` (dexllm#120) is whether ART's
   open of the source yields this dex: ART stops a zip at the first `classesN.dex`
   it cannot open, so a dex after that one is `False` even when it verifies.

@@ -796,7 +796,7 @@ PYBIND11_MODULE(_dexkit_core, m) {
     // Never throws — a bad/unopenable/non-dex file is reported as a valid=False
     // verdict with a reason. For a loadable source the verdicts are byte-
     // identical to DexKit(path).verify_report(). lenient=True skips
-    // VerifyInsns and accepts value strings out of order (dexllm#112).
+    // VerifyInsns and accepts a post-build string edit (dexllm#112).
     m.def(
         "verify",
         [](const std::string& path, bool lenient, const std::string& mode) {
@@ -1194,7 +1194,8 @@ PYBIND11_MODULE(_dexkit_core, m) {
              "its 'dex\\n' magic). The arg keeps the name apk_path for "
              "backward compatibility. lenient=True skips instruction-operand "
              "checks (so a runtime-dumped, partially-decrypted dex loads) and "
-             "accepts value strings out of order, reported in verify_report()'s "
+             "accepts a post-build string edit (unsorted strings, a stale UTF-16 "
+             "length), reported in verify_report()'s "
              "art_deviations (dexllm#112). mode='isolated' (default) loads every dex "
              "that verifies; mode='runtime' loads only what ART's open would — "
              "a zip stops at the first classesN.dex ART cannot open (dexllm#120). "
@@ -1210,7 +1211,7 @@ PYBIND11_MODULE(_dexkit_core, m) {
              "the unpacked class win (mirrors ART, where the packer orders the "
              "decrypted dex first). Each dex still passes the load-time verifier; "
              "lenient=True skips instruction-operand checks (partially-decrypted "
-             "dumps) and accepts value strings out of order, reported in "
+             "dumps) and accepts a post-build string edit, reported in "
              "verify_report()'s art_deviations. A source that yields no dex is "
              "a valid=False row, not an error; the load raises only when no "
              "source yields one (dexllm#119). mode as for the single-path form; "

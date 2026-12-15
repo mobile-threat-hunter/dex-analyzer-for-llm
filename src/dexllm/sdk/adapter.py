@@ -190,8 +190,9 @@ class DexKitAdapter:
 
     Construct with a single apk/dex path or a list of sources (earlier sources get
     lower dex_ids; first-wins on a class collision). ``lenient`` runs the load-time
-    verifier leniently: partially-decrypted dumps load, and value strings out of
-    order are accepted and reported in ``art_deviations`` (dexllm#112). ``mode``
+    verifier leniently: partially-decrypted dumps load, and a post-build string
+    edit (an unsorted string table, a stale UTF-16 length) is accepted and
+    reported in ``art_deviations`` (dexllm#112). ``mode``
     decides what a rejected dex costs the dexes after it (dexllm#119/#120):
     ``"isolated"`` loads every dex that verifies, ``"runtime"`` only what ART's
     open would — read :meth:`load_status` either way.

@@ -200,8 +200,8 @@ public:
 
     // `lenient` runs the load-time verifier's lenient pass (VerifyInsns off, so a
     // runtime-dumped, partially-decrypted dex with garbage method bodies but valid
-    // structure still loads; value strings out of order accepted and reported,
-    // dexllm#112) — see VerifyDex's `check_insns`.
+    // structure still loads; a post-build string edit — an unsorted string table,
+    // a stale UTF-16 length — accepted and reported, dexllm#112) — see VerifyDex's `check_insns`.
     explicit DexKitExt(const std::string& apk_path, bool lenient = false,
                        LoadMode mode = LoadMode::Isolated);
 

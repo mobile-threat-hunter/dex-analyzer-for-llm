@@ -59,21 +59,32 @@ verdict per dex (a bare `.dex` → one entry; a zip/apk → one per `classes*.de
 loadable source the result is byte-identical to `DexKit(path).verify_report()`
 (same `VerifyDex` call, same `dex_id` assignment — accepted dexes get a running
 0-based id, rejected/undecompressible get `-1`). `lenient=True` skips
-`VerifyInsns` (ART's structural verifier has no such check) and accepts VALUE
-strings out of order — see below — as in the constructor. `mode` is the
+`VerifyInsns` (ART's structural verifier has no such check) and accepts a
+post-build string edit — see below — as in the constructor. `mode` is the
 constructor's too (below): the rows a session records depend on it, so a
 `verify()` that is to equal `verify_report()` takes the same `mode`.
 
 **`art_deviations` (dexllm#112).** Every row carries a list of what a
-`lenient` verify accepted that ART's `DexFileVerifier` rejects. Today there is
-one such acceptance: a string table whose VALUE strings (const-string operands,
-encoded values) are out of order or duplicated, the shape a post-build string
-swap leaves when it does not re-sort `string_ids`. It is accepted only when the
-strings used as IDENTIFIERS — type descriptors, proto shorty, field and method
-names — are still strictly ordered among themselves and the empty string, if
-any, is at index 0, because those are the only properties this library's
-readers rely on (it never binary-searches the table; ART's runtime does, which
-is why ART insists). `valid: True` says the dex is safe to analyse; a non-empty
+`lenient` verify accepted that ART's `DexFileVerifier` rejects. Today there are
+two such acceptances, both the shape a post-build string edit leaves:
+
+- a string table that is out of order: VALUE strings (const-string operands,
+  encoded values) may be out of order or duplicated, and the strings used as
+  IDENTIFIERS — type descriptors, proto shorty, field and method names — may be
+  out of order too, provided they are still unique among themselves and the
+  empty string, if any, is at index 0. Those are the only properties this
+  library's readers rely on (it never binary-searches the table; ART's runtime
+  does, which is why ART insists on the order). Until the second acceptance
+  below landed, identifiers had to stay ordered as well;
+- a string whose `utf16_size` disagrees with its content. Every reader here
+  skips that field and reads to the NUL, which is still bounded and whose
+  MUTF-8 is still validated.
+
+An edit that renames an identifier renames it everywhere this library looks:
+a framework type rewritten in place (`Landroid/provider/Telephony$Sms$Inbox;`
+-> `…/Messaging$Sms$Inbox;`) no longer matches the capability catalog, the
+permission-API join or the SDK member table, which key on the real names. The
+deviation says identifiers moved, not which ones. `valid: True` says the dex is safe to analyse; a non-empty
 `art_deviations` says it is not one ART would load. A strict verify never
 accepts that one. Since dexllm#120 the list also carries a **header checksum
 that does not match**, in either mode: ART checks the adler32 on open, the
@@ -132,8 +143,8 @@ single source raises `RuntimeError` on a non-dex/non-zip file, a zip with no
 source is a `valid: False` row and the others still load; the constructor raises
 only when no source yields a dex (dexllm#119 — before it, one bad file in a list
 failed the whole session). `lenient=True` skips instruction-operand checks (so a
-partially-decrypted dump loads) and accepts value strings out of order, reported
-per dex in `verify_report()`'s `art_deviations` (dexllm#112).
+partially-decrypted dump loads) and accepts a post-build string edit (an
+unsorted string table, a stale UTF-16 length), reported per dex in `verify_report()`'s `art_deviations` (dexllm#112).
 
 **`mode`** (dexllm#119/#120) decides what a rejected dex costs the dexes after it:
 

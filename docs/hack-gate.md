@@ -558,9 +558,12 @@ stays ART's, and accepting is an explicit divergence.
 | C — re-sort the table and remap every string index | **FAIL HG1/HG5**: a second reader of every string-index position (code, encoded values, annotations, debug info, call sites) |
 | **D — accept under lenient only what the readers need** | passes |
 
-**D**, in `AcceptUnsortedValueStrings` (`dex_verifier.cpp`): a lenient pass
-accepts when **I1** the strings used as identifiers (type descriptors, proto
-shorty, field / method names) are strictly increasing among themselves and
+**D**, in `AcceptUnsortedValueStrings` (`dex_verifier.cpp`; since renamed
+`AcceptUnsortedStrings`, and I1 relaxed from ORDERED to UNIQUE — see the
+CLAUDE.md section on post-build string edits): a lenient pass
+accepted, as first shipped, when **I1** the strings used as identifiers (type
+descriptors, proto shorty, field / method names) were strictly increasing among
+themselves (now: unique) and
 **I3** the empty string is only at index 0; otherwise ART's failure stands. The
 acceptance is decided by ROLE, from the id tables (HG4), and REPORTED: a new
 `art_deviations` list on every verify row, raw / `.pyi` / SDK / MCP (HG6). A

@@ -1,4 +1,4 @@
-"""A dex whose VALUE strings are out of order loads under ``lenient=True`` (dexllm#112).
+"""A post-build string edit loads under ``lenient=True`` (dexllm#112).
 
 The shape is a post-build string swap: a builder overwrites some string
 constants (a real sample swapped AppsFlyer URL templates for gambling URLs),
@@ -9,8 +9,15 @@ what its readers rely on is narrower, and the lenient pass accepts on exactly
 that:
 
 * I1 -- the strings used as IDENTIFIERS (type descriptors, proto shorty,
-  field / method names) are strictly ordered among themselves;
+  field / method names) are content-unique among themselves. This first said
+  "strictly ordered", which implies uniqueness and asks for more than any
+  reader uses; a real sample renamed framework types in place and stayed
+  unique while losing the order;
 * I3 -- the empty string, if present, is only at index 0.
+
+The same pass accepts a string whose ``utf16_size`` disagrees with its
+content (ART ``:1860`` / ``:1938``): every reader skips that uleb and reads to
+the NUL, and the same sample left the field alone after editing the text.
 
 Anything else keeps ART's failure, a strict verify is ART's verdict unchanged,
 and an accepted deviation is REPORTED on the verify row (``art_deviations``).
@@ -104,6 +111,13 @@ def _swap(i, j):
     return edit
 
 
+def _dup(i, j):
+    def edit(b, get, put):
+        put(j, get(i))  # index j names index i's bytes: two equal contents
+
+    return edit
+
+
 # Two VALUE strings of the fixture, and two IDENTIFIERS.
 V1, V2 = b"a\tb", b"a\x7fb"
 I1A, I1B = b"APOS", b"ASTRAL"
@@ -182,14 +196,28 @@ def test_a_duplicated_value_string_is_found_by_content(value_duplicated):
     assert dk.list_value_strings().count("a\tb") == 1  # deduplicated by content
 
 
-def test_an_identifier_out_of_order_is_still_rejected(tmp_path):
+def test_an_identifier_out_of_order_but_unique_is_accepted(tmp_path):
     """I1: two FIELD NAMES swapped. Every name stays valid and every id table
-    stays index-ordered, so only the string order says anything -- and the
-    lenient pass refuses it, because type / member identity keys on content."""
+    stays index-ordered, so only the string order says anything. ART refuses
+    it; the lenient pass accepts it, because the names are still unique -- and
+    each field now reads the OTHER name, by index, in every view."""
     p = _craft(tmp_path, "ident_swap", _swap(_index_of(I1A), _index_of(I1B)))
-    for lenient in (False, True):
-        [row] = dexllm.verify(p, lenient=lenient)
-        assert (row["valid"], row["reason"]) == (False, OOO), (lenient, row)
+    [row] = dexllm.verify(p)
+    assert (row["valid"], row["reason"]) == (False, OOO), row
+    [row] = dexllm.verify(p, lenient=True)
+    assert row["valid"] and row["reason"] == "", row
+    [dev] = row["art_deviations"]
+    assert dev.startswith("string_ids: ") and "identifier strings are unique" in dev
+    dk = dexllm.DexKit([p], lenient=True)
+    names = [f.name for f in dk.get_class_summary(CLS).fields]
+    assert names.index("ASTRAL") < names.index("APOS"), names
+    assert dk.find_fields_by_name("APOS", declaring_class=CLS)
+
+
+def test_a_value_only_swap_says_the_identifiers_are_ordered(value_swapped):
+    [row] = dexllm.verify(value_swapped, lenient=True)
+    [dev] = row["art_deviations"]
+    assert "(identifier strings are ordered)" in dev, dev
 
 
 def test_an_empty_string_off_index_0_is_still_rejected(tmp_path):
@@ -234,7 +262,7 @@ def test_a_file_neither_mode_loads_raises_the_strict_error(tmp_path):
 
     p = tmp_path / "ident.dex"
     p.write_bytes(
-        open(_craft(tmp_path, "i", _swap(_index_of(I1A), _index_of(I1B))), "rb").read()
+        open(_craft(tmp_path, "i", _dup(_index_of(I1A), _index_of(I1B))), "rb").read()
     )
     with pytest.raises(RuntimeError, match=OOO):
         open_strict_then_lenient(str(p))
@@ -260,27 +288,29 @@ def _role_indices(b):
     }
 
 
-# One identifier per ROLE, each used in THAT role only, moved into a value
-# slot where it lands out of order among the identifiers. A role missing from
-# the verifier's identifier set would let exactly that craft through.
-_ROLE_MOVES = {
-    "type": (b"LLiteralEscapes;", b"\x0c"),
-    "shorty": (b"L", b"a\tb"),
-    "field_name": (b"APOS", b"a\x7fb"),
-    "method_name": (b"all", b"\xc0\x80"),
+# One pair per ROLE: index `i` is used in THAT role only, and is made to name
+# the bytes of identifier `j`. Two identifiers with equal content break I1, so
+# a role missing from the verifier's identifier set lets exactly that craft
+# through. `shorty` has one shorty-only string, so its partner is `V`, which is
+# also a type: the dup is caught only if the SHORTY role is counted.
+_ROLE_DUPS = {
+    "type": (b"Ljava/lang/String;", b"Ljava/lang/Object;"),
+    "shorty": (b"L", b"V"),
+    "field_name": (b"ASTRAL", b"APOS"),
+    "method_name": (b"<init>", b"all"),
 }
 
 
-@pytest.mark.parametrize("role", sorted(_ROLE_MOVES))
-def test_an_identifier_of_every_role_moved_out_of_order_is_rejected(role, tmp_path):
-    ident, value = _ROLE_MOVES[role]
+@pytest.mark.parametrize("role", sorted(_ROLE_DUPS))
+def test_an_identifier_of_every_role_duplicated_is_rejected(role, tmp_path):
+    victim, twin = _ROLE_DUPS[role]
     b = FIXTURE.read_bytes()
     roles = _role_indices(b)
-    i, v = _index_of(ident), _index_of(value)
-    # premises: `ident` is used in this role and no other, `value` in none
+    i, j = _index_of(victim), _index_of(twin)
+    # premise: `victim` is used in this role and no other; `twin` is an identifier
     assert [r for r, ids in roles.items() if i in ids] == [role]
-    assert not any(v in ids for ids in roles.values())
-    p = _craft(tmp_path, f"move_{role}", _swap(i, v))
+    assert any(j in ids for ids in roles.values())
+    p = _craft(tmp_path, f"dup_{role}", _dup(j, i))
     [row] = dexllm.verify(p, lenient=True)
     assert (row["valid"], row["reason"]) == (False, OOO), row
 
@@ -346,13 +376,6 @@ def test_a_rejected_main_dex_beside_a_good_sibling_is_not_silently_dropped(
     assert "classes.dex" in refusal and OOO in refusal, refusal
 
 
-def _dup(i, j):
-    def edit(b, get, put):
-        put(j, get(i))  # index j names index i's bytes: two equal contents
-
-    return edit
-
-
 @pytest.mark.parametrize(
     "src,dst",
     [(I1A, I1B), (b"Ljava/lang/Object;", b"Ljava/lang/String;")],
@@ -379,3 +402,98 @@ def test_a_stale_mcp_note_does_not_survive_a_clean_reopen(value_swapped, tmp_pat
     p.write_bytes(FIXTURE.read_bytes())
     r = mcp_server.dispatch_tool("dexllm_verify_report", {"apk_path": str(p)})
     assert "session_note" not in r, r
+
+
+def _relength(content, delta):
+    """Rewrite the utf16_size uleb of the string `content`, keeping its width
+    (every fixture string is short, so the uleb is one byte either way)."""
+
+    def edit(b, get, put):
+        off = get(_index_of(content))
+        assert b[off] < 0x80 and 0 <= b[off] + delta < 0x80
+        b[off] += delta
+
+    return edit
+
+
+LEN = "string_data length mismatch"
+
+
+@pytest.mark.parametrize(
+    "content,delta",
+    [(V1, +1), (V1, -1), (I1A, +3), (b"LLiteralEscapes;", -2)],
+    ids=["value_long", "value_short", "field_name", "type_descriptor"],
+)
+def test_a_wrong_utf16_size_is_a_lenient_deviation(content, delta, tmp_path):
+    """ART rejects a string whose utf16_size disagrees with its content, in
+    both directions. No reader here consults that field, so the lenient pass
+    accepts it, reports it, and every view reads the same strings as the
+    unmodified fixture -- identifiers included."""
+    p = _craft(tmp_path, "relen", _relength(content, delta))
+    [row] = dexllm.verify(p)
+    assert (row["valid"], row["reason"], row["art_deviations"]) == (False, LEN, [])
+    with pytest.raises(RuntimeError, match=LEN):
+        dexllm.DexKit(p)
+    [row] = dexllm.verify(p, lenient=True)
+    assert row["valid"] and row["reason"] == "", row
+    assert row["art_deviations"] == [
+        "string_data: 1 string_ids entry whose utf16_size disagrees with "
+        "the content; ART's DexFileVerifier rejects this dex"
+    ], row
+    assert not row["art_open"]
+    dk = dexllm.DexKit([p], lenient=True)
+    clean = dexllm.DexKit(str(FIXTURE))
+    assert dk.list_classes() == clean.list_classes()
+    assert dk.list_value_strings() == clean.list_value_strings()
+    assert dk.decompile_class(CLS) == clean.decompile_class(CLS)
+    assert dk.render_class_smali(CLS) == clean.render_class_smali(CLS)
+
+
+def test_a_wrong_utf16_size_is_still_bounded_by_the_nul(tmp_path):
+    """The relaxation is the length FIELD only: a malformed sequence still
+    fails in both modes."""
+
+    def edit(b, get, put):
+        off = get(_index_of(V1)) + 1  # past the uleb: 'a', TAB, 'b', NUL
+        b[off + 1] = 0x80  # a bare continuation byte
+
+    p = _craft(tmp_path, "badseq", edit)
+    for lenient in (False, True):
+        [row] = dexllm.verify(p, lenient=lenient)
+        assert not row["valid"] and "MUTF-8" in row["reason"], row
+
+
+def test_a_string_with_no_nul_in_the_image_still_fails(tmp_path):
+    """...and so does a string whose bytes run to the end of the image: point
+    one string_id at the file's last byte. That byte is the whole uleb, so the
+    string's content would start past the end of the file."""
+    b = FIXTURE.read_bytes()
+    last = len(b) - 1
+    assert b[last] < 0x80  # premise: a one-byte uleb, nothing after it
+
+    def edit(bb, get, put):
+        put(_index_of(V1), last)
+
+    p = _craft(tmp_path, "nonul", edit)
+    for lenient in (False, True):
+        [row] = dexllm.verify(p, lenient=lenient)
+        assert not row["valid"] and "NUL" in row["reason"], row
+
+
+def test_both_string_deviations_are_reported_in_order(tmp_path):
+    """A stale length AND an identifier swap in one dex: both are reported, the
+    intra-section one (string_data) before the inter-section one (string_ids)."""
+    swap = _swap(_index_of(I1A), _index_of(I1B))
+    relen = _relength(V1, +1)
+
+    def edit(b, get, put):
+        relen(b, get, put)
+        swap(b, get, put)
+
+    p = _craft(tmp_path, "both", edit)
+    [row] = dexllm.verify(p, lenient=True)
+    assert row["valid"], row
+    assert [d.split(":")[0] for d in row["art_deviations"]] == [
+        "string_data",
+        "string_ids",
+    ], row

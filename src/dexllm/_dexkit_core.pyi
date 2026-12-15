@@ -531,7 +531,8 @@ class DexKit:
     class-name collision, so list a runtime-dumped dex BEFORE the original APK
     (this mirrors ART). ``lenient=True`` skips instruction-operand checks, so a
     partially-decrypted dump (valid structure, garbage method bodies) still
-    loads, and accepts VALUE strings out of order (ART rejects that; reported in
+    loads, and accepts a post-build string edit -- an unsorted string table, a
+    stale UTF-16 length (ART rejects both; reported in
     ``verify_report()``'s ``art_deviations``, dexllm#112); header/ids/code_item
     bounds stay verified either way.
 
