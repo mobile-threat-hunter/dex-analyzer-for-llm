@@ -236,8 +236,8 @@ BODIES = {
         "}",
         "return;",
     ],
-    # the inner do-while's test is written once. (Its polarity is inverted --
-    # `if-eq` LEAVES the inner loop -- a pre-existing posttest defect, as before.)
+    # the inner do-while's test is written once. `if-eq` LEAVES the inner loop,
+    # so it loops while the two differ (dexllm#140).
     "sharedLatchDo()V": [
         "while(true) {",
         "int v0 = L.n();",
@@ -249,7 +249,7 @@ BODIES = {
         "}",
         "do {",
         "L.a();",
-        "} while(L.n() == v0);",
+        "} while(L.n() != v0);",
         "}",
         "return;",
     ],

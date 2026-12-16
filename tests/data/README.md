@@ -618,3 +618,12 @@ pre-fix build the handler loops vanish and the catch falls into the code after
 the try.
 
 It is part of this project and carries this project's licence.
+
+`latch-polarity.dex` (md5 `13d0ac2b18f16825b3be7ffda148a21b`) was written for
+dexllm#140 and assembled from the committed `latch-polarity.smali` the same way.
+Each method is a do-while whose latch test leaves the loop on its TRUE branch --
+an `if-eq`, an `if-eqz`, the XmlPullParser `||` idiom, and a try at the loop
+header -- plus an `if-ne` control that re-enters on it. On the pre-fix build
+every one but the control prints its `} while (cond)` inverted.
+
+It is part of this project and carries this project's licence.

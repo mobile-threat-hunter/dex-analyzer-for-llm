@@ -416,6 +416,15 @@ public:
     BasicBlock* cond_node = nullptr;  // the wrapped header (any block type)
 };
 
+// dexllm#140 (beyond-DAD): make a posttest loop's latch test true on the back
+// edge, so `} while (cond)` reads the way the bytecode loops. When the latch's
+// FALSE branch re-enters the loop (the LoopBlock, or a TryBlock wrapped around
+// it) and its TRUE branch does not, the test is negated and the branches
+// swapped (semantics-preserving). Anything else -- a latch that is not a
+// CondBlock, or neither branch re-entering -- is left as written. Both
+// emitters call it, so the text and the AST agree.
+void NegateLatchToBackEdge(LoopBlock* loop);
+
 // =============================================================================
 // TryBlock — DAD: basic_blocks.py:263
 // =============================================================================

@@ -3269,7 +3269,7 @@ label node) -- the demotion exposes it in 4 more methods (`FlvExtractor.read`,
 `Mp4Extractor.read`, `BlockSort.fallbackSort`, gms `zzd.run`) -- dexllm#139; a posttest test
 is written without checking which branch is the back edge, so its polarity is
 inverted when the test's TRUE branch leaves (`sharedLatchDo`,
-`WebvttParserUtil`) -- dexllm#140; a labeled `continue` to an outer loop is not written (dexllm#141); a
+`WebvttParserUtil`) -- dexllm#140, FIXED (section below); a labeled `continue` to an outer loop is not written (dexllm#141); a
 loop whose exit lands on a switch's join loses it (`loopInCase`);
 `next_case_` is a single member, not a stack, so a next case reached through an
 if arm is inlined and its label lost (`loopToNextCase`, dexllm#142); a switch none of whose
@@ -3350,6 +3350,67 @@ edges; dexllm#145); a loop reached from two handlers is written under the first 
 restored arm returns an `Iterator`-typed `null` from a `boolean` method
 (dexllm#147)
 (register conflation, newly visible).
+
+### A do-while prints the condition its bytecode loops on (dexllm#140, 2026-12-16)
+
+`} while (cond)` repeats while `cond` holds, so the condition written must be the
+latch test's BACK-EDGE branch. DAD's `writer.py:271` writes the latch test as
+compiled, and a latch whose TRUE branch leaves the loop came out inverted:
+`WebvttParserUtil.findNextCueHeader` looped while the line was empty where the
+bytecode loops while it is not, and the support library's XmlPullParser idiom
+read `} while((v1 == 2) || (v1 == 1));` for "skip to the first START_TAG".
+Identical before and after dexllm#138 (`ClosesDoWhile` accepts both
+polarities). Beyond-DAD, no `*DADFaithful` sibling (no parity suite asserts loop
+conditions).
+
+**Fix:** `NegateLatchToBackEdge` ([basic_blocks.cpp](native/dad_cpp/basic_blocks.cpp)),
+called by `Writer::EmitLoop` and `JSONWriter::visit_loop_node` in their posttest
+branch -- the pretest rule (`writer.py:241`) applied to the latch. When the
+latch CondBlock's FALSE branch re-enters the loop and its TRUE branch does not,
+it calls `neg()` and swaps the branches. "Re-enters" is the LoopBlock itself, or
+a TryBlock chain whose `try_start` reaches it: CatchStruct remaps a try at the
+loop header (dexllm#122's residual) and the latch's back edge then names the
+TryBlock. A compound latch negates by De Morgan (`Condition::neg`). The swap is
+output-equivalent today (measured byte-identical over the corpus without it) and
+is kept so the IR's branches match the negated test.
+
+**Measured (a/b OFF = v0.37.0 `91801ffc` vs ON `ef67ca99`, SAME capture, every
+class of `test_apk/APK` + `tests/data`):** 27,208 classes -> **31 change on 5
+sources, 57 lines, 0 line counts moved**: 56 `} while(` lines flip polarity, and
+one empty `if (v0_2 > 0L) {}` in androidx `SelfDestructiveThread.postAndWait`
+becomes `<= 0L` -- that latch is rendered again as an `if` through a catch path
+after the loop, both arms empty on both builds. A correctness reviewer checked
+all 87 `} while(` lines of the changed classes against the smali (latch offset
+from the D-3 pc_map, back edge resolved through gotos): **0 mismatches**, every
+flipped one inverted before; text and AST agree on every changed method.
+parity 29/29, pytest 2595 passed / 24 skipped, TRUE corpus-less (`test_apk`
+moved aside, restore asserted) 2140 / 479 / 0, narrowed to
+`tests/data/multidex.apk` 2457 / 162, sweep 21,374-class 0-crash GATE: PASS,
+determinism 3 `PYTHONHASHSEED`s -> one digest, lint trio clean.
+
+**Guards:** [tests/test_latch_polarity.py](tests/test_latch_polarity.py) on the
+authored `tests/data/latch-polarity.smali` (+ `.dex`): an `if-eq` exit, an
+`if-eqz` exit, the XmlPullParser `||` exit, a try at the loop header (polarity
+pinned only), the `if-ne` control, text and AST operators per method, and the
+corpus `ColorStateListInflaterCompat` case. `test_continue_loop.py`'s
+`sharedLatchDo` pin, which recorded the defect, now reads `!=`. **9 mutants, each
+BUILT with a distinct `.so` md5, control asserted after: 6 killed** (the helper a
+no-op, either emitter not calling it, the TryBlock chain not followed, swap
+without negate, every latch negated), **3 equivalent, each measured
+output-identical over all 27,208 classes**: negate without swap (above);
+"negate whenever the true branch does not re-enter" (the neither-re-enters case
+is empty once a TryBlock is followed); "negate whenever the false branch
+re-enters" (a latch both of whose branches re-enter does not close a do-while,
+so the loop is not posttest).
+
+**Two reviewers, 0 defects.** Adversarial: four `&&`/`||` mixes, a latch inside
+a catch, a latch reached through a handler, shared and nested latches, a latch
+that heads an inner pretest loop, nested try chains -- all correct or unchanged.
+**Recorded, NOT fixed:** a negated `cmpl`/`cmpg` float latch is an ordered Java
+comparison, wrong for NaN only (`cmpl-float; if-gez :exit` -> `while(p2 < 0f)`,
+where the bytecode keeps looping on NaN; OFF was wrong for every value) -- the
+pretest and `if` negations share it; and a latch rendered again as an `if`
+through a catch path now prints the negated orientation (both arms empty).
 
 ### `verify()` valid means loadable, on every header shape ART accepts (dexllm#148, 2026-12-10)
 

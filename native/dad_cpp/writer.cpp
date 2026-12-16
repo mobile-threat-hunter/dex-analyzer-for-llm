@@ -1483,6 +1483,12 @@ void Writer::EmitLoop(LoopBlock* loop) {
         DecIndent();
         WriteIndent(); Write("}\n");
     } else {
+        // dexllm#140 (beyond-DAD): `} while (cond)` loops while cond holds, so
+        // the latch's TRUE branch must be the back edge. DAD writer.py:271
+        // writes the test as-is; when its true branch is the exit (an `if-eq`
+        // that leaves), negate and swap -- the pretest rule above, applied to
+        // the latch.
+        NegateLatchToBackEdge(loop);
         WriteIndent(); Write("do {\n");
         IncIndent();
         loop_follow_.push_back(follow);

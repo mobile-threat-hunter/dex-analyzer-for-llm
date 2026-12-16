@@ -385,6 +385,31 @@ void LoopBlock::Visit(Visitor& /*visitor*/) {
     // DAD: basic_blocks.py:241 visitor.visit_loop_node(self).
 }
 
+void NegateLatchToBackEdge(LoopBlock* loop) {
+    auto* lc = loop ? dynamic_cast<CondBlock*>(loop->latch) : nullptr;
+    if (!lc) return;
+    // A branch re-enters the loop when it IS the loop, or a try CatchStruct
+    // wrapped around it (a try at the loop header: its branches are remapped
+    // to the TryBlock, whose try_start is the loop -- dexllm#122).
+    auto back = [loop](NodeBase* x) {
+        for (int d = 0; x && d < 64; ++d) {
+            if (x == loop) return true;
+            auto* tb = dynamic_cast<TryBlock*>(x);
+            x = tb ? tb->try_start : nullptr;
+        }
+        return false;
+    };
+    if (back(lc->true_branch) || !back(lc->false_branch)) return;
+    lc->neg();
+    // The swap keeps the branches matching the negated test, so a later reader
+    // of true_branch -- the latch rendered again as an `if` through a catch
+    // path, or a second call here, which then returns at once -- sees the same
+    // control flow. No reader today changes its output without it (measured:
+    // byte-identical over the corpus); it is kept for the IR, as the pretest
+    // negation in EmitLoop keeps it.
+    std::swap(lc->true_branch, lc->false_branch);
+}
+
 void LoopBlock::visit_cond(Visitor& visitor) {
     // DAD: basic_blocks.py:244 self.cond.visit_cond(visitor). DAD's
     // ShortCircuitBlock.visit_cond → self.cond.visit() →

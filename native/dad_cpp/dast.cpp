@@ -558,6 +558,7 @@ void JSONWriter::visit_loop_node(LoopBlock* loop) {
         cond_expr = get_cond_block(loop);
     } else if (loop->looptype.is_posttest()) {
         isDo = true;
+        NegateLatchToBackEdge(loop);  // dexllm#140: see Writer::EmitLoop.
         latch_node_.push_back(loop->latch);
     } else if (loop->looptype.is_endless()) {
         isDo = false;
