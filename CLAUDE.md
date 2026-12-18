@@ -3266,10 +3266,10 @@ Java fixture exist.
 **Residuals, pre-existing, NOT fixed:** a `break` meant for the loop inside a
 switch nested in it exits the switch (needs a labeled break; the AST has no
 label node) -- the demotion exposes it in 4 more methods (`FlvExtractor.read`,
-`Mp4Extractor.read`, `BlockSort.fallbackSort`, gms `zzd.run`) -- dexllm#139; a posttest test
+`Mp4Extractor.read`, `BlockSort.fallbackSort`, gms `zzd.run`) -- dexllm#139, FIXED for the innermost loop's exit (section below; the outer-exit and loop-follow cases stay open); a posttest test
 is written without checking which branch is the back edge, so its polarity is
 inverted when the test's TRUE branch leaves (`sharedLatchDo`,
-`WebvttParserUtil`) -- dexllm#140, FIXED (section below); a labeled `continue` to an outer loop is not written (dexllm#141); a
+`WebvttParserUtil`) -- dexllm#140, FIXED (section below); a labeled `continue` to an outer loop is not written (dexllm#141, FIXED below); a
 loop whose exit lands on a switch's join loses it (`loopInCase`);
 `next_case_` is a single member, not a stack, so a next case reached through an
 if arm is inlined and its label lost (`loopToNextCase`, dexllm#142); a switch none of whose
@@ -3411,6 +3411,107 @@ comparison, wrong for NaN only (`cmpl-float; if-gez :exit` -> `while(p2 < 0f)`,
 where the bytecode keeps looping on NaN; OFF was wrong for every value) -- the
 pretest and `if` negations share it; and a latch rendered again as an `if`
 through a catch path now prints the negated orientation (both arms empty).
+
+
+### A jump a bare `break` / `continue` cannot express is labeled (dexllm#139, dexllm#141, 2026-12-18)
+
+DAD's Java has no labeled jump. A `break` names the innermost breakable
+construct, so a loop exit written inside a `switch` nested in the loop left only
+the switch and the code after the switch ran instead of the loop exit
+(dexllm#139, the issue's own smali: `T.add(v0)` after the loop unreachable).
+dexllm#138 wrote `continue` for a back edge to the innermost loop's header; a
+back edge to an OUTER loop's header was still written as nothing, so it fell
+through into whatever the walk wrote next (dexllm#141;
+commons-compress `BlockSort.mainQSort3` fell into a `return;` after one
+partition step where the bytecode goes back to the outer loop). Beyond-DAD, no `*DADFaithful`
+sibling (no parity suite asserts jumps).
+
+**`JumpScopes`** ([jump_scopes.h](native/dad_cpp/include/jump_scopes.h)): a
+stack of loop and switch frames that the Writer and the JSONWriter each keep and
+ask the same questions in the same walk order. `Break(follow)` is a bare
+`break` unless a switch sits between the innermost loop and the jump;
+`Continue(head)` is a bare `continue` for the innermost loop and
+`continue loopN` for an outer one. Labels are `loopN`, numbered per method in
+the order the walk first needs one; a loop nothing names by label carries none.
+The Writer inserts `loopN: ` on the header's own line once the body is written
+(the buffer is a `std::string` now), so no D-3 line number moves; the AST fills
+the label slot DAD's statement nodes already carry and always left null
+(`['WhileStatement', 'loop0', ...]`, `['JumpStatement', 'break', 'loop0']`).
+`IsContinue` covers an outer header, and EmitIf's backward-true swap keeps such
+an arm where it is written. And a statement block that ends in the loop exit
+sets `need_break_` false: a switch case ending there wrote `break; break;`.
+
+**Deliberately NOT done, and measured rather than argued:** a jump to an OUTER
+loop's exit. DAD's `loop->follow` is not always the loop's real exit — on
+`ColorStateListInflaterCompat.inflate` the outer endless loop's follow is the
+first block of the INNER loop's body — so a `break outer` there moved the inner
+body out of its loop (javac: a new `missing return statement` in 13 class records). It
+was built, measured and reverted; such code is still inlined where it is
+reached, as before. `Break` only replaces the bare `break` the pre-existing code
+already wrote for the innermost loop's follow.
+
+**Measured (a/b OFF = v0.37.0+#140 `ef67ca99` vs ON `31cca60d`, SAME capture,
+every class of `test_apk/APK` + `tests/data`):** 27,209 classes -> **40 change
+on 6 sources**, 23,367 -> 23,394 lines in them, and every changed line is one of:
+27 `break;` -> `break loopN;`, 28 `continue loopN;` added, 3 dead `break;`
+removed, 2 `} else {` added (an else arm that is a `continue loopN;`), and 48
+headers gaining `loopN: `. Every labeled jump is lexically inside its label
+(scanner over the whole ON capture, 55 jumps, 0 out of scope). An endless loop
+followed by code with no jump that leaves it: **46 -> 26, no class worse** (the
+26 are loops whose exit edge DAD does not structure at all — `BlockSort
+.fallbackSort`'s inner `while(true)` exits into `v2 *= 2` — the loop-follow
+family, not a jump). javac over the changed top-level classes (android-36,
+`-XDshould-stop.ifError=FLOW`): **3,725 -> 3,710 errors, `unreachable statement`
+28 -> 16**. Six classes gain one unreachable statement each, all the same shape:
+a path that FELL INTO misplaced code (a `return;`, or code from after the loop)
+now ends in a correct `continue loopN;`, and the misplaced code is dead —
+OFF was a wrong answer there, ON is right and leaves the leftover. Text vs AST
+labels agree on all 1,022 methods of the changed classes and the fixtures —
+with one recorded exception: on an adversarial-fuzz input (seed 7, release,
+`LZ;->m2()V`) the AST carries a label the text does not, from a PRE-EXISTING
+walk-order divergence between the two emitters, so the agreement is a claim about
+the corpus and the fixtures, not a structural one.
+parity 29/29, pytest 2616 passed / 24 skipped, TRUE corpus-less (`test_apk` moved aside, restore asserted) 2160 / 480 / 0, narrowed to `tests/data/multidex.apk` 2478 / 162,
+sweep 21,374-class / 242,514 method-block 0-crash GATE: PASS, determinism 3
+`PYTHONHASHSEED`s -> one digest, lint trio clean.
+
+**Guards:** [tests/test_labeled_jumps.py](tests/test_labeled_jumps.py) on the
+authored `tests/data/labeled-jumps.smali` (packed-switch shapes d8 does not
+produce from a small Java switch; `issue()` is the issue body verbatim) and
+`labeled-jumps-java.java` (`continue outer` from an inner loop, from a switch in
+it, two levels out): pinned bodies, controls that must stay unlabeled, every
+label enclosing its jumps, text ≡ AST, the AST slots, javac accepting every
+label, and the corpus `FlvExtractor.read` — plus `labeled-jumps-debug.java`,
+built with `d8 --debug`, whose one method was delta-reduced from an adversarial
+fuzz case (below). **19 mutants, each BUILT with a distinct `.so` md5, control
+`31cca60d` asserted before and after: 17 killed, 2 equivalent.** M0 (the four
+production files at HEAD) reproduces the OFF md5 `ef67ca99` exactly and fails 13;
+killed: `Break` / `Continue` always bare, `IsOuterHead` false, either emitter's
+label dropped, either switch frame dropped, either `need_break_` reset dropped,
+every loop exit labeled, the innermost `continue` labeled, either swap clause's
+outer half removed, either `IsContinue`'s outer half removed. Equivalent: the
+Writer popping an endless loop's frame before its latch (the latch is written
+only when a posttest loop has not, and nothing in it is a labeled jump) and a
+do-while's frame carrying the loop as its head (#138's `ClosesDoWhile` means
+nothing in a do-while body branches to its header).
+
+**Two reviewers.** The adversarial one ran a fuzz of 564 method pairs (0
+OK→DIFF) and found the one thing this section's first cut got wrong: the
+EmitIf swap clause's outer half had been REMOVED as "equivalent" — on fuzz
+seed 8 (`--debug`) a backward true branch to an OUTER header beside a
+false-branch follow then loses its `continue loop0;` and leaves an empty `if`.
+Restored in both emitters, and the reduced case is `labeled-jumps-debug.dex`
+(874 characters of body: smaller ones lose the shape, and `--release` loses it
+too). The correctness one found the text ≡ AST check counting only LABELED
+jumps (a dead bare `break` in one emitter passed — M9 survived), now counting
+every jump, and asked for the do-while shape (`doSwitch`).
+
+**Residuals, recorded:** a jump to an outer loop's exit (above); a for-loop
+`continue outer` that targets the update block — the `continue loopN` is right,
+but the update block is shared by two paths and written on one of them only
+(the #114 shared-tail family); `BlockSort.fallbackSort` / gms `zzd.run` named in
+dexllm#139 are the loop-follow family, unchanged; a `do-while` outer loop is
+never a `continue` target (its back edge is its latch).
 
 ### `verify()` valid means loadable, on every header shape ART accepts (dexllm#148, 2026-12-10)
 

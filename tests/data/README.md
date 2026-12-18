@@ -627,3 +627,30 @@ header -- plus an `if-ne` control that re-enters on it. On the pre-fix build
 every one but the control prints its `} while (cond)` inverted.
 
 It is part of this project and carries this project's licence.
+
+`labeled-jumps.dex` (md5 `accdb3f61453d0caaf596b5fe2111ecc`) was written for
+dexllm#139 and dexllm#141 and assembled from the committed `labeled-jumps.smali`
+the same way (`--api 26`). Each method has a loop jump inside a `packed-switch`,
+which d8 does not produce from a small Java switch: `issue()` is the dexllm#139
+issue body verbatim (a case's `if` leaves the loop), `pretest()` the same in a
+pretest loop, `pretestGoto()` a case whose last statement leaves the loop,
+`switchOuterContinue()` a case that returns to an OUTER loop's header,
+`doSwitch()` the issue shape in a do-while (its label is on `do`), and
+`noLoop()` a switch with no loop as the control.
+
+`labeled-jumps-java.dex` (md5 `5932f8e55e9b49991144a831f723cf5a`) is
+`labeled-jumps-java.java` compiled with `javac 17.0.17 -source 8 -target 8` and
+`d8 --release --min-api 26` (D8 8.10.9-dev, build-tools 36.0.0): Java's
+`continue outer;` from an inner loop, from a switch in the inner loop and two
+levels out, plus controls that need no label.
+
+`labeled-jumps-debug.dex` (md5 `d61c2317f91d2816e3cd07f878ea5ab9`) is
+`labeled-jumps-debug.java` built the same way but with `d8 --debug`. Its one
+method, `swapOuterHead()`, was delta-reduced from an adversarial fuzz case: a
+backward true branch to an OUTER loop's header beside a false-branch follow,
+which must stay `continue loop0;`. Under `--release` d8 lays the method out
+differently and the shape is gone, which is why it is a dex of its own. The
+reduction stopped at a body that still carries unrelated nesting; smaller
+bodies lose the shape.
+
+All three are part of this project and carry this project's licence.

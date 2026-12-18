@@ -220,13 +220,20 @@ AV TryStmt(AV tryb, std::vector<AV> pairs) {
     return AV::Arr({AV::Str("TryStatement"), AV::Null(), std::move(tryb),
                     AV::Arr(std::move(pairs))});
 }
-AV LoopStmt(bool isdo, AV cond, AV body) {
-    return AV::Arr({AV::Str(isdo ? "DoStatement" : "WhileStatement"), AV::Null(),
+// The second slot is the statement's label (DAD always leaves it null);
+// dexllm#139 / dexllm#141 fill it for a loop a labeled jump names.
+AV LoopStmt(bool isdo, AV cond, AV body, const std::string& label = {}) {
+    return AV::Arr({AV::Str(isdo ? "DoStatement" : "WhileStatement"),
+                    label.empty() ? AV::Null() : AV::Str(label),
                     std::move(cond), std::move(body)});
 }
-AV JumpStmt(std::string keyword) {
-    return AV::Arr({AV::Str("JumpStatement"), AV::Str(std::move(keyword)),
-                    AV::Null()});
+// `stmt` is a JumpScopes answer: "break", "continue", or either with a label.
+AV JumpStmt(const std::string& stmt) {
+    const auto sp = stmt.find(' ');
+    if (sp == std::string::npos)
+        return AV::Arr({AV::Str("JumpStatement"), AV::Str(stmt), AV::Null()});
+    return AV::Arr({AV::Str("JumpStatement"), AV::Str(stmt.substr(0, sp)),
+                    AV::Str(stmt.substr(sp + 1))});
 }
 AV ThrowStmt(AV expr) {
     return AV::Arr({AV::Str("ThrowStatement"), std::move(expr)});
@@ -514,7 +521,7 @@ void JSONWriter::visit_node(NodeBase* node) {
     // Beyond-DAD (dexllm#138): see Writer::VisitNode.
     if (IsContinue(node)) {
         need_break_ = false;
-        add(JumpStmt("continue"));
+        add(JumpStmt(jumps_.Continue(node)));
         return;
     }
     auto* nn = dynamic_cast<Node*>(node);
@@ -568,14 +575,18 @@ void JSONWriter::visit_loop_node(LoopBlock* loop) {
     const bool entry_ltail = loop_tail_;
     loop_head_.push_back(loop->looptype.is_posttest() ? nullptr : loop);
     loop_tail_ = true;
+    std::string label;
     AstValue body = scope([&] {
         loop_follow_.push_back(follow);
+        jumps_.PushLoop(follow, loop->looptype.is_posttest() ? nullptr : loop);
         if (loop->looptype.is_pretest()) {
             visit_node(loop->true_branch);
         } else {
             // DAD: visit_node(loop.cond) — wrapped header (any block type).
             if (loop->cond_node) visit_node(loop->cond_node);
         }
+        // The Writer visits an endless loop's latch inside the frame too.
+        if (!loop->looptype.is_endless()) label = jumps_.Pop();
         loop_follow_.pop_back();
 
         if (loop->looptype.is_pretest()) {
@@ -589,6 +600,7 @@ void JSONWriter::visit_loop_node(LoopBlock* loop) {
         } else if (!written_latches_.count(loop->latch)) {
             visit_node(loop->latch);
         }
+        if (loop->looptype.is_endless()) label = jumps_.Pop();
     });
     loop_head_.pop_back();
     loop_tail_ = entry_ltail;
@@ -604,7 +616,7 @@ void JSONWriter::visit_loop_node(LoopBlock* loop) {
         if (auto* lc = dynamic_cast<CondBlock*>(loop->latch))
             loop_off = CondReprOff(lc);
     }
-    add_off(LoopStmt(isDo, std::move(cond_expr), std::move(body)), loop_off);
+    add_off(LoopStmt(isDo, std::move(cond_expr), std::move(body), label), loop_off);
     if (follow) visit_node(follow);
 }
 
@@ -629,7 +641,7 @@ void JSONWriter::visit_cond_node(CondBlock* cond) {
     NodeBase* lf = loop_follow_.back();
     if (lf != nullptr && (lf == cond->true_branch || lf == cond->false_branch)) {
         AstValue cond_expr = get_cond_block(cond);
-        scopes.push_back(scope([&] { add(JumpStmt("break")); }));
+        scopes.push_back(scope([&] { add(JumpStmt(jumps_.Break(lf))); }));
         scopes.push_back(scope([&] { visit_node(cond->false_branch); }));
         add_off(IfStmt(std::move(cond_expr), std::move(scopes)),
                 CondReprOff(cond));  // D-3
@@ -640,9 +652,10 @@ void JSONWriter::visit_cond_node(CondBlock* cond) {
             cond->true_branch == follow || cond->true_branch == next_case_;
         bool backward = cond->true_branch && cond->num > cond->true_branch->num;
         // dexllm#138: see Writer::EmitIf.
-        if (backward && !arm_ltail && cond->false_branch == follow &&
-            cond->true_branch == loop_head_.back() &&
-            visited_nodes_.count(cond->true_branch))
+        if (backward && cond->false_branch == follow &&
+            visited_nodes_.count(cond->true_branch) &&
+            ((!arm_ltail && cond->true_branch == loop_head_.back()) ||
+             jumps_.IsOuterHead(cond->true_branch)))
             backward = false;
         if (true_is_follow_or_next || backward) {
             cond->neg();
@@ -730,6 +743,7 @@ void JSONWriter::visit_switch_node(SwitchBlock* sw) {
     const size_t entry_case_depth = case_loop_depth_;
     NodeBase* default_node = sw->default_case;
     const auto& cases = sw->cases;
+    jumps_.PushSwitch();  // dexllm#139: see Writer::EmitSwitch
     for (size_t i = 0; i < cases.size(); ++i) {
         NodeBase* node = cases[i];
         if (visited_nodes_.count(node)) continue;
@@ -762,6 +776,7 @@ void JSONWriter::visit_switch_node(SwitchBlock* sw) {
         ksv_pairs.push_back(AstValue::Arr({AstValue::Arr({AstValue::Null()}),
                                            std::move(body)}));
     }
+    jumps_.Pop();
 
     add_off(SwitchStmt(std::move(cond_expr), std::move(ksv_pairs)),
             lins.empty() ? UINT32_MAX : lins.back()->source_byte_off);  // D-3
@@ -776,7 +791,10 @@ void JSONWriter::visit_statement_node(StatementBlock* stmt) {
     auto sucs = graph_->sucs(stmt);
     for (const auto& ins : stmt->get_ins()) visit_ins(ins);
     if (sucs.size() == 1) {
-        if (sucs[0] == loop_follow_.back()) add(JumpStmt("break"));
+        if (sucs[0] == loop_follow_.back()) {
+            need_break_ = false;  // dexllm#139: see Writer::EmitStatement
+            add(JumpStmt(jumps_.Break(sucs[0])));
+        }
         else if (sucs[0] == next_case_) need_break_ = false;
         else visit_node(sucs[0]);
     }

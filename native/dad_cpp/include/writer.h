@@ -22,6 +22,7 @@
 #include "basic_blocks.h"
 #include "graph.h"
 #include "instruction.h"
+#include "jump_scopes.h"
 #include "method_snapshot.h"
 #include "node.h"
 
@@ -40,7 +41,7 @@ public:
     void WriteMethod();
 
     // Final source string.
-    std::string str() const { return buffer_.str(); }
+    std::string str() const { return buffer_; }
 
     // D-3 (dexllm#1) — (java_line_1based, dex_byte_offset) pairs harvested as a
     // side-effect of WriteMethod. One entry per line (first-anchor-wins). Lines
@@ -75,7 +76,7 @@ private:
     // ─── Utilities ───────────────────────────────────────────────────────
     void WriteIndent();
     void Write(std::string_view s) {
-        buffer_ << s;
+        buffer_.append(s);
         // D-3 — track the current 1-based output line for pc_map harvesting.
         for (char c : s)
             if (c == '\n') ++current_line_;
@@ -114,7 +115,7 @@ private:
     // dexllm#122 — ScopeEscapingDefs' per-method index, built at the first try.
     std::shared_ptr<const struct ScopeIndex> scope_index_;
     const struct ScopeIndex* ScopeIndexFor();
-    std::ostringstream buffer_;
+    std::string buffer_;
     int indent_ = 0;
     int depth_ = 0;  // VisitNode recursion depth (stack-overflow guard)
 
@@ -134,6 +135,8 @@ private:
     // back edge, so the edge needs no statement (see Writer::VisitNode).
     std::vector<NodeBase*> loop_head_{nullptr};
     bool loop_tail_ = false;
+    // dexllm#139 / dexllm#141: loops and switches, for labeled break/continue.
+    JumpScopes jumps_;
     std::unordered_set<NodeBase*> written_latches_;  // posttest tests written
     // loop_follow_.size() when the current switch case began (dexllm#138)
     size_t case_loop_depth_ = static_cast<size_t>(-1);

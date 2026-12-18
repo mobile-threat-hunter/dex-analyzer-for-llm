@@ -822,6 +822,20 @@ parameter cannot be assigned in Java, so when the variable is also written
 outside its clause the text reads `catch (Throwable v0 /* A | B */)`; the AST
 still carries the `UnionType`.
 
+**A loop and a jump can carry a label (dexllm#139, dexllm#141).** DAD's
+statement nodes have a label slot that DAD always leaves `null`: a
+`WhileStatement` / `DoStatement`'s second element and a `JumpStatement`'s third.
+dexllm fills both when a bare jump would name the wrong construct — a loop exit
+written inside a `switch` nested in the loop (a bare `break` leaves only the
+switch), or a back edge to an OUTER loop's header (a bare `continue` restarts
+the innermost one). The text reads `loop0: while (...) {` and `break loop0;` /
+`continue loop0;`; the AST reads `['WhileStatement', 'loop0', ...]` and
+`['JumpStatement', 'break', 'loop0']`. Labels are `loopN`, numbered per method
+in the order the walk first needs one, and a loop no labeled jump names carries
+none. A consumer that ignored the slot because it was always `null` must now
+read it: `['JumpStatement', 'break', 'loop0']` does not leave the innermost
+construct.
+
 ---
 
 ## 4. Smali rendering (baksmali-style, no JVM)

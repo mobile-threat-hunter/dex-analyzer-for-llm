@@ -27,6 +27,7 @@
 #include "basic_blocks.h"
 #include "graph.h"
 #include "instruction.h"
+#include "jump_scopes.h"
 #include "method_snapshot.h"
 #include "node.h"
 
@@ -199,10 +200,11 @@ private:
         auto* fn = dynamic_cast<Node*>(follow);
         return fn && !fn->type.is_return() && visited_nodes_.count(follow);
     }
-    bool IsContinue(NodeBase* node) const {
-        return node && node == loop_head_.back() && !loop_tail_ &&
-               visited_nodes_.count(node);
+    bool IsContinue(NodeBase* node) const {  // see Writer::IsContinue
+        if (!node || !visited_nodes_.count(node)) return false;
+        return (node == loop_head_.back() && !loop_tail_) || jumps_.IsOuterHead(node);
     }
+    JumpScopes jumps_;  // dexllm#139 / dexllm#141: see Writer
     std::unordered_set<NodeBase*> visited_nodes_;
     NodeBase* next_case_ = nullptr;
     bool need_break_ = true;

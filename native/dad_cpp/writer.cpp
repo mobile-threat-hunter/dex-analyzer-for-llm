@@ -1153,9 +1153,11 @@ bool Writer::FallsToNextCase(NodeBase* n) const {
     return false;
 }
 
+// dexllm#141: a back edge to an OUTER loop's header is a jump wherever it is
+// written -- falling off reaches only the innermost loop's back edge.
 bool Writer::IsContinue(NodeBase* node) const {
-    return node && node == loop_head_.back() && !loop_tail_ &&
-           visited_.count(node);
+    if (!node || !visited_.count(node)) return false;
+    return (node == loop_head_.back() && !loop_tail_) || jumps_.IsOuterHead(node);
 }
 
 bool Writer::EmitsNothing(NodeBase* node) const {
@@ -1195,7 +1197,7 @@ void Writer::VisitNode(NodeBase* node) {
     // Like a return, it ends a switch case, which then takes no `break`.
     if (IsContinue(node)) {
         need_break_ = false;
-        WriteIndent(); Write("continue"); EndIns();
+        WriteIndent(); Write(jumps_.Continue(node)); EndIns();
         return;
     }
     auto* nn = dynamic_cast<Node*>(node);
@@ -1225,7 +1227,10 @@ void Writer::EmitStatement(StatementBlock* stmt) {
     for (const auto& ins : stmt->get_ins()) VisitIns(ins);
     if (sucs.size() == 1) {
         if (sucs[0] == loop_follow_.back()) {
-            WriteIndent(); Write("break"); EndIns();
+            // dexllm#139: control does not reach past a loop exit, so a switch
+            // case ending here takes no `break` of its own after it.
+            need_break_ = false;
+            WriteIndent(); Write(jumps_.Break(sucs[0])); EndIns();
         } else if (sucs[0] == next_case_) {
             need_break_ = false;
         } else {
@@ -1292,7 +1297,7 @@ void Writer::EmitIf(CondBlock* cond) {
         cond->visit_cond(wib);
         Write(") {\n");
         IncIndent();
-        WriteIndent(); Write("break;\n");
+        WriteIndent(); Write(jumps_.Break(loop_follow)); EndIns();
         DecIndent();
         WriteIndent(); Write("}\n");
         if (cond->false_branch) {
@@ -1380,9 +1385,12 @@ void Writer::EmitIf(CondBlock* cond) {
         // dexllm#138: a back edge to the loop header is backward, but beside a
         // false-branch follow it is a `continue` arm; swapping it into the
         // false position leaves it where no arm is written.
-        if (backward_true && !arm_ltail && cond->false_branch == follow &&
-            cond->true_branch == loop_head_.back() &&
-            visited_.count(cond->true_branch))
+        // dexllm#141: the same for an outer loop's header, which is a jump
+        // (`continue loopN`) wherever it is written.
+        if (backward_true && cond->false_branch == follow &&
+            visited_.count(cond->true_branch) &&
+            ((!arm_ltail && cond->true_branch == loop_head_.back()) ||
+             jumps_.IsOuterHead(cond->true_branch)))
             backward_true = false;
         if (true_is_follow || true_is_next_case || backward_true) {
             cond->neg();
@@ -1446,6 +1454,11 @@ void Writer::EmitLoop(LoopBlock* loop) {
     const bool entry_ltail = loop_tail_;
     loop_head_.push_back(loop->looptype.is_posttest() ? nullptr : loop);
     loop_tail_ = true;
+    // dexllm#139 / dexllm#141: where the header starts, and the label a jump
+    // from the body gave it. Inserted on the header's own line, so no line
+    // number (D-3 pc_map) moves; a later insertion is always further on.
+    size_t label_pos = 0;
+    std::string label;
 
     if (loop->looptype.is_pretest()) {
         // DAD: writer.py:241-243 — if true branch is the loop exit, negate
@@ -1455,7 +1468,9 @@ void Writer::EmitLoop(LoopBlock* loop) {
             std::swap(loop->true_branch, loop->false_branch);
         }
         RecordLine(CondReprIns(loop));  // D-3 — pretest `while (cond)` line
-        WriteIndent(); Write("while (");
+        WriteIndent();
+        label_pos = buffer_.size();
+        Write("while (");
         // DAD writer.py:246 loop.visit_cond(self) — dispatches to either
         // CondBlock (single ins) or Condition (short-circuit composite).
         // Previously we only handled cond_block path which made composite
@@ -1464,21 +1479,27 @@ void Writer::EmitLoop(LoopBlock* loop) {
         Write(") {\n");
         IncIndent();
         loop_follow_.push_back(follow);
+        jumps_.PushLoop(follow, loop);
         VisitNode(loop->true_branch);
+        label = jumps_.Pop();
         loop_follow_.pop_back();
         DecIndent();
         WriteIndent(); Write("}\n");
     } else if (loop->looptype.is_endless()) {
         // DAD writer.py:254 emits `while(true)` WITHOUT a space (unlike the
         // pretest `while (cond)` form) — match it exactly.
-        WriteIndent(); Write("while(true) {\n");
+        WriteIndent();
+        label_pos = buffer_.size();
+        Write("while(true) {\n");
         IncIndent();
         loop_follow_.push_back(follow);
+        jumps_.PushLoop(follow, loop);
         // DAD writer.py:262 visit_node(loop.cond) — the wrapped header node
         // (any block type), NOT only a CondBlock; a StatementBlock header here
         // carries the entire loop body.
         if (loop->cond_node) VisitNode(loop->cond_node);
         if (!written_latches_.count(loop->latch)) VisitNode(loop->latch);
+        label = jumps_.Pop();
         loop_follow_.pop_back();
         DecIndent();
         WriteIndent(); Write("}\n");
@@ -1489,12 +1510,16 @@ void Writer::EmitLoop(LoopBlock* loop) {
         // that leaves), negate and swap -- the pretest rule above, applied to
         // the latch.
         NegateLatchToBackEdge(loop);
-        WriteIndent(); Write("do {\n");
+        WriteIndent();
+        label_pos = buffer_.size();
+        Write("do {\n");
         IncIndent();
         loop_follow_.push_back(follow);
+        jumps_.PushLoop(follow, nullptr);
         latch_node_.push_back(loop->latch);
         if (loop->cond_node) VisitNode(loop->cond_node);
         latch_node_.pop_back();
+        label = jumps_.Pop();
         loop_follow_.pop_back();
         DecIndent();
         // DAD writer.py:269 emits the posttest latch as `} while(` WITHOUT a
@@ -1521,6 +1546,7 @@ void Writer::EmitLoop(LoopBlock* loop) {
         // writes it, as DAD does.)
         if (loop->latch) written_latches_.insert(loop->latch);
     }
+    if (!label.empty()) buffer_.insert(label_pos, label + ": ");
     loop_head_.pop_back();
     loop_tail_ = entry_ltail;
     // dexllm#138: a loop completes normally unless it is endless with no exit
@@ -1553,6 +1579,7 @@ void Writer::EmitSwitch(SwitchBlock* sw) {
     loop_tail_ = entry_ltail && FollowEndsBody(follow);
     const size_t entry_case_depth = case_loop_depth_;
     NodeBase* default_node = sw->default_case;
+    jumps_.PushSwitch();  // dexllm#139: a bare `break` in a case leaves the switch
     for (size_t i = 0; i < sw->cases.size(); ++i) {
         NodeBase* case_node = sw->cases[i];
         if (visited_.count(case_node)) continue;
@@ -1584,6 +1611,7 @@ void Writer::EmitSwitch(SwitchBlock* sw) {
         WriteIndent(); Write("default:\n");
         IncIndent(); VisitNode(default_node); DecIndent();
     }
+    jumps_.Pop();
     switch_follow_.pop_back();
     case_loop_depth_ = entry_case_depth;
     DecIndent();
@@ -1683,11 +1711,11 @@ void Writer::VisitIns(const IRFormPtr& ins) {
     // WriteIndent). Mirrors the AST path, where ins_to_stmt returns null for
     // the elided super and add_off no-ops.
     const uint32_t line_at_start = current_line_;
-    const auto pos_before = buffer_.tellp();
+    const auto pos_before = buffer_.size();
     WriterImpl wi(this);
     wi.constructor_ = is_constructor_;
     op->Accept(wi);
-    if (buffer_.tellp() != pos_before && !skip_)
+    if (buffer_.size() != pos_before && !skip_)
         RecordLineAt(line_at_start, op);
 }
 
