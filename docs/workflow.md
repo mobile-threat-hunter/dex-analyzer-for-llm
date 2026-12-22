@@ -202,4 +202,4 @@ sequenceDiagram
 - [architecture.md](architecture.md) — the static ports & adapters structure.
 - [dexkit-vs-art-dex-handling.md](dexkit-vs-art-dex-handling.md) — verification,
   multidex, and MUTF-8 vs AOSP/ART.
-- [CLAUDE.md](../CLAUDE.md) — the decompiler port internals.
+- [CLAUDE.md](../CLAUDE.md) — the decompiler port rules; [dev-history.md](dev-history.md) — the per-issue record.

@@ -36,7 +36,8 @@ verify → search → decompile → agent, all diagrammed),
 [docs/architecture.md](docs/architecture.md) for the ports-&-adapters boundary map,
 [docs/dexkit-vs-art-dex-handling.md](docs/dexkit-vs-art-dex-handling.md) for how dexllm's
 DEX handling compares to AOSP/ART (verification, multidex, cross-dex),
-and [CLAUDE.md](CLAUDE.md) for the decompiler port internals.
+[CLAUDE.md](CLAUDE.md) for the decompiler port's rules, and
+[docs/dev-history.md](docs/dev-history.md) for the per-issue engineering record.
 
 ## Architecture
 
@@ -291,7 +292,7 @@ androguard's multi-second whole-program analysis.
 │                           UPSTREAM records the baseline and the fork point, and
 │                           docs/dexkit-vendor-divergences.md every local change)
 ├── test_apk/               APK corpus for regression (fetched separately; gitignored)
-├── CLAUDE.md               decompiler port internals / dev notes
+├── CLAUDE.md               decompiler port rules (per-issue history: docs/dev-history.md)
 └── LICENSE                 Apache-2.0
 ```
 
