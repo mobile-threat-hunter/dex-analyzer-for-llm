@@ -225,21 +225,6 @@ public:
     void visit_this() override { w_->Write("this"); }
     void visit_super() override { w_->Write("super"); }
 
-    // DAD: writer.py:357 visit_short_circuit_condition.
-    // cond1/cond2 are Condition::Operand* (passed as void* through the
-    // Visitor interface to avoid basic_blocks.h ↔ visitor.h dependency).
-    void visit_short_circuit_condition(bool isnot, bool isand,
-                                        void* c1_p, void* c2_p) override {
-        auto* cond1 = static_cast<Condition::Operand*>(c1_p);
-        auto* cond2 = static_cast<Condition::Operand*>(c2_p);
-        if (isnot && cond1) cond1->neg();
-        w_->Write("(");
-        if (cond1) cond1->visit_cond(*this);
-        w_->Write(isand ? ") && (" : ") || (");
-        if (cond2) cond2->visit_cond(*this);
-        w_->Write(")");
-    }
-
     // ─── visit_assign: DAD writer.py:494 ─────────────────────────────────
     void visit_assign(IRForm* lhs, IRForm* rhs) override {
         if (lhs != nullptr) {
@@ -965,7 +950,7 @@ private:
 public:
     bool constructor_ = false;
     // dexllm#132: the clause's catch types when its handler catches several
-    // (CatchBlock::catch_alternatives), set by EmitTry for the one visit of
+    // (CatchBlock::catch_alternatives), set by WriteTry for the one visit of
     // that clause's move-exception.
     const std::vector<std::string>* catch_alts_ = nullptr;
 };
@@ -1114,561 +1099,154 @@ void Writer::WriteMethod() {
     if (graph_ && graph_->control_enters_non_instruction) {
         Write("  // control enters at a non-instruction offset");
     }
+    // beyond-DAD (dexllm#142): no layout of the body says what the bytecode runs.
+    const auto plan = PlanRegions(*graph_);
+    if (!plan->matches) Write("  // control flow differs from the bytecode");
     Write("\n");
     Write(Space());
     Write("{\n");
     IncIndent();
-    tail_pos_ = true;  // the method body's top-level chain is in tail position
-    VisitNode(graph_->entry);
+    WriteRegion(*plan);
     DecIndent();
     Write(Space());
     Write("}\n");
 }
 
-// True when VisitNode(node) would return before writing anything — the same
-// early-return conditions, in the same order.
-// dexllm#138: the join node after an if / switch / try writes nothing at this
-// point -- none, the loop exit, the header, or code already written -- so
-// leaving the construct ends the loop body's chain here.
-bool Writer::FollowEndsBody(NodeBase* follow) const {
-    if (!follow || follow == loop_follow_.back() || follow == loop_head_.back())
-        return true;
-    auto* fn = dynamic_cast<Node*>(follow);
-    return fn && !fn->type.is_return() && visited_.count(follow);
-}
-
-// dexllm#138: `n` runs straight into the next switch case -- the path
-// EmitStatement ends with need_break_ = false so the case falls through. Only
-// at the case's own level: inside a loop in the case a `break` would leave the
-// loop instead.
-bool Writer::FallsToNextCase(NodeBase* n) const {
-    if (!next_case_ || loop_follow_.size() != case_loop_depth_) return false;
-    for (int i = 0; n && i < 64; ++i) {
-        if (n == next_case_) return true;
-        if (!dynamic_cast<StatementBlock*>(n) || visited_.count(n)) return false;
-        auto s = graph_->sucs(n);
-        if (s.size() != 1) return false;
-        n = s[0];
-    }
-    return false;
-}
-
-// dexllm#141: a back edge to an OUTER loop's header is a jump wherever it is
-// written -- falling off reaches only the innermost loop's back edge.
-bool Writer::IsContinue(NodeBase* node) const {
-    if (!node || !visited_.count(node)) return false;
-    return (node == loop_head_.back() && !loop_tail_) || jumps_.IsOuterHead(node);
-}
-
-bool Writer::EmitsNothing(NodeBase* node) const {
-    if (!node) return true;
-    if (node == if_follow_.back() || node == switch_follow_.back() ||
-        node == loop_follow_.back() || node == latch_node_.back() ||
-        node == try_follow_.back()) return true;
-    if (IsContinue(node)) return false;
-    auto* nn = dynamic_cast<Node*>(node);
-    return nn && !nn->type.is_return() && visited_.count(node);
-}
-
-void Writer::VisitNode(NodeBase* node) {
-    if (!node) return;
-    // The graph DFS/post_order passes are iterative to avoid stack overflow on
-    // large CFGs, but this structural emit walk recurses (EmitIf/EmitLoop/... ->
-    // VisitNode). A crafted method with thousands of nested if/follow blocks would
-    // overflow the native stack — an uncatchable SIGSEGV that the per-method
-    // try/catch and safe.py's hang-only wrapper cannot contain. Cap the depth and
-    // throw so decompiler.cpp's catch turns it into an empty decompile. Real
-    // methods nest far below this (DAD's effective Python recursion limit is ~1k).
-    struct DepthGuard {
-        int& d;
-        explicit DepthGuard(int& x) : d(x) { ++d; }
-        ~DepthGuard() { --d; }
-    } depth_guard(depth_);
-    if (depth_ > 2000) {
-        throw std::runtime_error("decompile: structured emit recursion too deep");
-    }
-    if (node == if_follow_.back() || node == switch_follow_.back() ||
-        node == loop_follow_.back() || node == latch_node_.back() ||
-        node == try_follow_.back()) return;
-    // Beyond-DAD (dexllm#138): a back edge to the enclosing loop's header from
-    // a point that does not fall off the end of the body. DAD has no
-    // `continue`: the visited header emitted nothing and the edge read as
-    // falling through to whatever the walk wrote next (an if's join code).
-    // Like a return, it ends a switch case, which then takes no `break`.
-    if (IsContinue(node)) {
-        need_break_ = false;
-        WriteIndent(); Write(jumps_.Continue(node)); EndIns();
+// DAD: writer.py:357 visit_short_circuit_condition.
+void Writer::WriteTest(const Test& t) {
+    if (!t.right) {
+        EmitExpr(t.leaf.get());
         return;
     }
-    auto* nn = dynamic_cast<Node*>(node);
-    if (nn && !nn->type.is_return() && visited_.count(node)) return;
-    visited_.insert(node);
+    Write("(");
+    WriteTest(*t.left);
+    Write(t.isand ? ") && (" : ") || (");
+    WriteTest(*t.right);
+    Write(")");
+}
 
-    auto* bb = dynamic_cast<BasicBlock*>(node);
-    if (bb) {
-        // var_to_declare: emit `Type vN;` for undeclared variables.
-        WriterImpl wi(this);
-        for (const auto& var : bb->var_to_declare) {
-            wi.visit_decl(dynamic_cast<Variable*>(var.get()));
-        }
+void Writer::WriteBlock(const Region& r) {
+    IncIndent();
+    WriteRegion(r);
+    DecIndent();
+}
+
+// Renders the statement tree PlanRegions decided on (region.h).
+void Writer::WriteRegion(const Region& r) {
+    switch (r.kind) {
+        case Region::Kind::Seq:
+            for (const auto& k : r.kids) WriteRegion(*k);
+            return;
+        case Region::Kind::Decl:
+            WriterImpl(this).visit_decl(r.var);
+            return;
+        case Region::Kind::Stmts:
+            tail_pos_ = r.tail;
+            for (const auto& ins : r.ins) VisitIns(ins);
+            return;
+        case Region::Kind::Jump:
+            WriteIndent(); Write(r.text); EndIns();
+            return;
+        case Region::Kind::If:     WriteIf(r); return;
+        case Region::Kind::Loop:   WriteLoop(r); return;
+        case Region::Kind::Block:
+            WriteIndent(); Write(r.label + ": {\n");
+            WriteBlock(*r.kids[0]);
+            WriteIndent(); Write("}\n");
+            return;
+        case Region::Kind::Switch: WriteSwitch(r); return;
+        case Region::Kind::Try:    WriteTry(r); return;
     }
-
-    if (auto* x = dynamic_cast<StatementBlock*>(node)) { EmitStatement(x); return; }
-    if (auto* x = dynamic_cast<ReturnBlock*>(node))    { EmitReturn(x); return; }
-    if (auto* x = dynamic_cast<ThrowBlock*>(node))     { EmitThrow(x); return; }
-    if (auto* x = dynamic_cast<LoopBlock*>(node))      { EmitLoop(x); return; }
-    if (auto* x = dynamic_cast<CondBlock*>(node))      { EmitIf(x); return; }
-    if (auto* x = dynamic_cast<SwitchBlock*>(node))    { EmitSwitch(x); return; }
-    if (auto* x = dynamic_cast<TryBlock*>(node))       { EmitTry(x); return; }
 }
 
-void Writer::EmitStatement(StatementBlock* stmt) {
-    auto sucs = graph_->sucs(stmt);
-    for (const auto& ins : stmt->get_ins()) VisitIns(ins);
-    if (sucs.size() == 1) {
-        if (sucs[0] == loop_follow_.back()) {
-            // dexllm#139: control does not reach past a loop exit, so a switch
-            // case ending here takes no `break` of its own after it.
-            need_break_ = false;
-            WriteIndent(); Write(jumps_.Break(sucs[0])); EndIns();
-        } else if (sucs[0] == next_case_) {
-            need_break_ = false;
-        } else {
-            VisitNode(sucs[0]);
-        }
-    }
-}
-
-void Writer::EmitReturn(ReturnBlock* ret) {
-    need_break_ = false;
-    for (const auto& ins : ret->get_ins()) VisitIns(ins);
-}
-
-void Writer::EmitThrow(ThrowBlock* thr) {
-    need_break_ = false;  // dexllm#138: a throw ends the case like a return
-    for (const auto& ins : thr->get_ins()) VisitIns(ins);
-}
-
-void Writer::EmitIf(CondBlock* cond) {
-    // D-3 — map the `if (…)` header line once. All three emit forms below
-    // (both-branches-same comment, break form, normal) open their header on the
-    // current line and share the same if-test offset; recording once here is
-    // cleaner than three call sites and the same-line dedup is a backstop.
-    RecordLine(CondReprIns(cond));
-    // Tail position (for the <clinit> return-void drop): the `if`'s branches are
-    // in tail position only if the `if` itself is (entry_tail) AND has no follow
-    // (nothing runs after the if/else join). Restore to entry_tail for the
-    // follow visit. Conservative on the special forms below (false).
-    const bool entry_tail = tail_pos_;
-    if (cond->false_branch == cond->true_branch) {
-        // DAD writer.py:285-306 — when both branches point to the same code,
-        // emit a comment explaining the situation, the commented condition,
-        // then the body inline, then a closing comment. This documents the
-        // unreachable-else without producing dead Java.
+void Writer::WriteIf(const Region& r) {
+    // D-3 — map the `if (…)` header line once: every form below opens its
+    // header on the current line.
+    RecordLine(r.test->ReprIns());
+    if (r.same_target) {
+        // DAD writer.py:285-306
         WriteIndent();
         Write("// Both branches of the condition point to the same code.\n");
-        WriteIndent();
-        Write("// if (");
-        WriterImpl wi(this); wi.constructor_ = is_constructor_;
-        cond->visit_cond(wi);
+        WriteIndent(); Write("// if (");
+        WriteTest(*r.test);
         Write(") {\n");
-        IncIndent();
-        tail_pos_ = false;
-        VisitNode(cond->true_branch);
-        tail_pos_ = entry_tail;
-        DecIndent();
-        WriteIndent();
-        Write("// }\n");
+        WriteBlock(*r.kids[0]);
+        WriteIndent(); Write("// }\n");
         return;
     }
-    // DAD writer.py:318-328 — break form. When a branch of this if leaves the
-    // enclosing loop (targets loop_follow), emit `if (cond) { break; }` and then
-    // continue with the in-loop branch. Without this the loop-exit edge produced
-    // an empty `if (cond) {}` with the break silently dropped.
-    NodeBase* loop_follow = loop_follow_.empty() ? nullptr : loop_follow_.back();
-    if (loop_follow != nullptr && cond->false_branch == loop_follow) {
-        cond->neg();
-        std::swap(cond->true_branch, cond->false_branch);
-    }
-    if (loop_follow != nullptr &&
-        (cond->true_branch == loop_follow || cond->false_branch == loop_follow)) {
-        WriteIndent(); Write("if (");
-        WriterImpl wib(this); wib.constructor_ = is_constructor_;
-        cond->visit_cond(wib);
-        Write(") {\n");
-        IncIndent();
-        WriteIndent(); Write(jumps_.Break(loop_follow)); EndIns();
-        DecIndent();
-        WriteIndent(); Write("}\n");
-        if (cond->false_branch) {
-            tail_pos_ = entry_tail;  // the in-loop remainder inherits the if's tail
-            VisitNode(cond->false_branch);
-        }
-        return;
-    }
-    NodeBase* follow = nullptr;
-    auto it = cond->follow.find("if");
-    if (it != cond->follow.end()) follow = it->second;
-    // Branches are in tail position iff the if is AND there's no join code after.
-    const bool branch_tail = entry_tail && (follow == nullptr);
-
-    // DAD writer.py:352-363 — an if with NO follow (no join code after it)
-    // visits BOTH arms unconditionally: no swap, no `if_follow` push, no
-    // visited check on the false arm. dexllm#113: this branch used to be
-    // folded into the follow path below, whose visited check dropped a false
-    // arm that is a ReturnBlock already reached through the true arm —
-    // returns are re-emitted at every reaching path (VisitNode's is_return
-    // exemption), so the text lost a `return` the AST (dast.cpp, which ports
-    // this branch) keeps. That path also pushed a nullptr `if_follow`; not
-    // pushing is DAD's and dast's shape, and measured output-equivalent on
-    // the whole corpus (IfStruct hands an enclosing follow to inner conds).
-    if (follow == nullptr) {
-        WriteIndent();
-        Write("if (");
-        WriterImpl wi3(this); wi3.constructor_ = is_constructor_;
-        cond->visit_cond(wi3);
-        Write(") {\n");
-        IncIndent();
-        tail_pos_ = branch_tail;
-        // dexllm#138: need_break_ is "control reaches the end of what has been
-        // written". Each arm starts reachable, and the if completes normally
-        // when either arm does -- DAD let the LAST jump written in either arm
-        // decide, so `if (c) return;` (or `continue;`) took the switch case's
-        // `break;` with it.
-        // When exactly one arm falls into the next case, the other one's
-        // normal completion is a `break` of its own: one after the if would
-        // stop the falling arm too.
-        const bool t_falls = FallsToNextCase(cond->true_branch);
-        const bool f_falls = FallsToNextCase(cond->false_branch);
-        const bool split = t_falls != f_falls;
-        need_break_ = true;
-        VisitNode(cond->true_branch);
-        if (split && !t_falls && need_break_) {
-            WriteIndent(); Write("break"); EndIns(); need_break_ = false;
-        }
-        bool reach = need_break_;
-        need_break_ = true;
-        DecIndent();
-        // DAD writes `} else {` here unconditionally, so an arm VisitNode
-        // would emit nothing for (a follow guard, or an already-visited
-        // non-return block) renders as an empty `} else { }`. Omit only that
-        // empty arm: the AST keeps an empty block, which says the same thing.
-        if (!EmitsNothing(cond->false_branch)) {
-            WriteIndent(); Write("} else {\n");
-            IncIndent();
-            tail_pos_ = branch_tail;
-            VisitNode(cond->false_branch);
-            if (split && !f_falls && need_break_) {
-                WriteIndent(); Write("break"); EndIns(); need_break_ = false;
-            }
-            DecIndent();
-        }
-        need_break_ = reach || need_break_;
-        WriteIndent(); Write("}\n");
-        tail_pos_ = entry_tail;
-        return;
-    }
-
-    // DAD: writer.py:319-326 — if the true branch goes straight to the follow
-    // (or to next_case inside a switch body), negate the condition and swap
-    // branches so we emit `if (cond) { body }` instead of
-    // `if (!cond) { } else { body }`. Also fires for the `cond.num > true.num`
-    // ordering heuristic (true branch would be a backward jump).
-    // dexllm#138: an arm falls off into the loop's back edge only when the
-    // join code after the if writes nothing (no follow, or the loop exit).
-    const bool entry_ltail = loop_tail_;
-    const bool arm_ltail = entry_ltail && FollowEndsBody(follow);
-    if (follow != nullptr && cond->true_branch != nullptr) {
-        bool true_is_follow = (cond->true_branch == follow);
-        bool true_is_next_case = (cond->true_branch == next_case_);
-        bool backward_true = cond->num > cond->true_branch->num;
-        // dexllm#138: a back edge to the loop header is backward, but beside a
-        // false-branch follow it is a `continue` arm; swapping it into the
-        // false position leaves it where no arm is written.
-        // dexllm#141: the same for an outer loop's header, which is a jump
-        // (`continue loopN`) wherever it is written.
-        if (backward_true && cond->false_branch == follow &&
-            visited_.count(cond->true_branch) &&
-            ((!arm_ltail && cond->true_branch == loop_head_.back()) ||
-             jumps_.IsOuterHead(cond->true_branch)))
-            backward_true = false;
-        if (true_is_follow || true_is_next_case || backward_true) {
-            cond->neg();
-            std::swap(cond->true_branch, cond->false_branch);
-        }
-    }
-
-    WriteIndent();
-    Write("if (");
-    WriterImpl wi(this); wi.constructor_ = is_constructor_;
-    cond->visit_cond(wi);
+    WriteIndent(); Write("if (");
+    WriteTest(*r.test);
     Write(") {\n");
-    IncIndent();
-    loop_tail_ = arm_ltail;
-    need_break_ = true;  // dexllm#138: see the no-follow path above
-    if (cond->true_branch && cond->true_branch != follow) {
-        if_follow_.push_back(follow);
-        tail_pos_ = branch_tail;
-        VisitNode(cond->true_branch);
-        if_follow_.pop_back();
-    }
-    bool reach = need_break_;
-    need_break_ = true;
-    DecIndent();
-    // DAD writer.py:335-340 — emit else only when (a) follow is NOT one of
-    // the branches AND (b) cond.false has not already been visited. The
-    // visited check matters because visit_node(cond.true) may have walked
-    // into cond.false through normal successor edges; emitting else then
-    // would either duplicate code or produce an empty `} else { }`.
-    bool is_else = !(follow == cond->true_branch ||
-                     follow == cond->false_branch);
-    if (is_else && cond->false_branch &&
-        cond->false_branch != cond->true_branch &&
-        (!visited_.count(cond->false_branch) ||
-         IsContinue(cond->false_branch))) {
+    WriteBlock(*r.kids[0]);
+    const Region* other = r.kids.size() > 1 ? r.kids[1].get() : nullptr;
+    if (other && !r.exit_form && !r.no_else) {
         WriteIndent(); Write("} else {\n");
-        IncIndent();
-        if_follow_.push_back(follow);
-        tail_pos_ = branch_tail;
-        VisitNode(cond->false_branch);
-        if_follow_.pop_back();
-        DecIndent();
+        WriteBlock(*other);
     }
-    need_break_ = reach || need_break_;
     WriteIndent(); Write("}\n");
-    loop_tail_ = entry_ltail;
-    tail_pos_ = entry_tail;  // the follow (join code) inherits the if's tail
-    if (follow) VisitNode(follow);
+    if (r.exit_form) WriteRegion(*other);
 }
 
-void Writer::EmitLoop(LoopBlock* loop) {
-    NodeBase* follow = nullptr;
-    auto fit = loop->follow.find("loop");
-    if (fit != loop->follow.end()) follow = fit->second;
-    WriterImpl wi(this); wi.constructor_ = is_constructor_;
-    // A return inside a loop body is reached mid-iteration, never in the method's
-    // tail position — keep it (conservative). The follow inherits the loop's tail.
-    const bool entry_tail = tail_pos_;
-    tail_pos_ = false;
-    // dexllm#138: the body's own chain falls off into the back edge.
-    const bool entry_ltail = loop_tail_;
-    loop_head_.push_back(loop->looptype.is_posttest() ? nullptr : loop);
-    loop_tail_ = true;
-    // dexllm#139 / dexllm#141: where the header starts, and the label a jump
-    // from the body gave it. Inserted on the header's own line, so no line
-    // number (D-3 pc_map) moves; a later insertion is always further on.
-    size_t label_pos = 0;
-    std::string label;
-
-    if (loop->looptype.is_pretest()) {
-        // DAD: writer.py:241-243 — if true branch is the loop exit, negate
-        // the cond and swap so the body lives in true_branch.
-        if (loop->true_branch != nullptr && loop->true_branch == follow) {
-            loop->neg();
-            std::swap(loop->true_branch, loop->false_branch);
-        }
-        RecordLine(CondReprIns(loop));  // D-3 — pretest `while (cond)` line
-        WriteIndent();
-        label_pos = buffer_.size();
-        Write("while (");
-        // DAD writer.py:246 loop.visit_cond(self) — dispatches to either
-        // CondBlock (single ins) or Condition (short-circuit composite).
-        // Previously we only handled cond_block path which made composite
-        // loop conds emit as empty `while () {}`.
-        loop->visit_cond(wi);
-        Write(") {\n");
-        IncIndent();
-        loop_follow_.push_back(follow);
-        jumps_.PushLoop(follow, loop);
-        VisitNode(loop->true_branch);
-        label = jumps_.Pop();
-        loop_follow_.pop_back();
-        DecIndent();
-        WriteIndent(); Write("}\n");
-    } else if (loop->looptype.is_endless()) {
-        // DAD writer.py:254 emits `while(true)` WITHOUT a space (unlike the
-        // pretest `while (cond)` form) — match it exactly.
-        WriteIndent();
-        label_pos = buffer_.size();
-        Write("while(true) {\n");
-        IncIndent();
-        loop_follow_.push_back(follow);
-        jumps_.PushLoop(follow, loop);
-        // DAD writer.py:262 visit_node(loop.cond) — the wrapped header node
-        // (any block type), NOT only a CondBlock; a StatementBlock header here
-        // carries the entire loop body.
-        if (loop->cond_node) VisitNode(loop->cond_node);
-        if (!written_latches_.count(loop->latch)) VisitNode(loop->latch);
-        label = jumps_.Pop();
-        loop_follow_.pop_back();
-        DecIndent();
-        WriteIndent(); Write("}\n");
-    } else {
-        // dexllm#140 (beyond-DAD): `} while (cond)` loops while cond holds, so
-        // the latch's TRUE branch must be the back edge. DAD writer.py:271
-        // writes the test as-is; when its true branch is the exit (an `if-eq`
-        // that leaves), negate and swap -- the pretest rule above, applied to
-        // the latch.
-        NegateLatchToBackEdge(loop);
-        WriteIndent();
-        label_pos = buffer_.size();
-        Write("do {\n");
-        IncIndent();
-        loop_follow_.push_back(follow);
-        jumps_.PushLoop(follow, nullptr);
-        latch_node_.push_back(loop->latch);
-        if (loop->cond_node) VisitNode(loop->cond_node);
-        latch_node_.pop_back();
-        label = jumps_.Pop();
-        loop_follow_.pop_back();
-        DecIndent();
-        // DAD writer.py:269 emits the posttest latch as `} while(` WITHOUT a
-        // space (unlike the pretest `while (` form, like the endless
-        // `while(true)`). Match it exactly.
-        // D-3 — posttest `} while(latch)` line ↔ latch's dex offset.
-        if (auto* latch_cb = dynamic_cast<CondBlock*>(loop->latch))
-            RecordLine(CondReprIns(latch_cb));
-        WriteIndent(); Write("} while(");
-        // DAD writer.py:271 loop.latch.visit_cond(self). visit_cond dispatches
-        // virtually: a plain CondBlock latch emits its single ins; a
-        // ShortCircuitBlock latch (compound `&&`/`||` do-while condition) emits
-        // the whole Condition tree. The old `get_ins().back()` path only handled
-        // the single-ins case → short-circuit do-while conditions emitted as
-        // empty `} while ()`.
-        if (auto* latch_cond = dynamic_cast<CondBlock*>(loop->latch)) {
-            latch_cond->visit_cond(wi);
-        }
-        Write(");\n");
-        // dexllm#138: the latch is written now, as the loop's test. An outer
-        // loop can share it as its own back-edge source, and an endless outer
-        // loop visits its latch after the body -- it must not write it again.
-        // (Only that visit: a path reaching the latch through a handler still
-        // writes it, as DAD does.)
-        if (loop->latch) written_latches_.insert(loop->latch);
+void Writer::WriteLoop(const Region& r) {
+    // D-3 — pretest `while (cond)` line
+    if (r.loop == Region::LoopKind::Pretest) RecordLine(r.test->ReprIns());
+    WriteIndent();
+    if (!r.label.empty()) Write(r.label + ": ");
+    switch (r.loop) {
+        case Region::LoopKind::Pretest:
+            Write("while (");
+            WriteTest(*r.test);
+            Write(") {\n");
+            break;
+        // DAD writer.py:254 / writer.py:269 write `while(true)` and `} while(`
+        // WITHOUT the pretest form's space — match them exactly.
+        case Region::LoopKind::Endless:  Write("while(true) {\n"); break;
+        case Region::LoopKind::Posttest: Write("do {\n"); break;
     }
-    if (!label.empty()) buffer_.insert(label_pos, label + ": ");
-    loop_head_.pop_back();
-    loop_tail_ = entry_ltail;
-    // dexllm#138: a loop completes normally unless it is endless with no exit
-    // (a jump inside its body says nothing about what follows the loop).
-    need_break_ = !(loop->looptype.is_endless() && follow == nullptr);
-    tail_pos_ = entry_tail;
-    if (follow) VisitNode(follow);
+    WriteBlock(*r.kids[0]);
+    if (r.loop == Region::LoopKind::Posttest) {
+        // D-3 — posttest `} while(latch)` line ↔ latch's dex offset.
+        RecordLine(r.test->ReprIns());
+        WriteIndent(); Write("} while(");
+        WriteTest(*r.test);
+        Write(");\n");
+    } else {
+        WriteIndent(); Write("}\n");
+    }
 }
 
-void Writer::EmitSwitch(SwitchBlock* sw) {
-    auto lins = sw->get_ins();
-    WriterImpl wi(this); wi.constructor_ = is_constructor_;
-    // Conservative: a return inside a switch case is kept (break/fall-through
-    // structuring makes tail position ambiguous). The follow inherits the tail.
-    const bool entry_tail = tail_pos_;
-    tail_pos_ = false;
-    for (size_t i = 0; i + 1 < lins.size(); ++i) VisitIns(lins[i]);
-    if (!lins.empty()) RecordLine(lins.back().get());  // D-3 — `switch (x)` line
-    WriteIndent(); Write("switch (");
-    if (!lins.empty()) lins.back()->Accept(wi);
+void Writer::WriteSwitch(const Region& r) {
+    if (!r.ins.empty()) RecordLine(r.ins.back().get());  // D-3 — `switch (x)` line
+    WriteIndent();
+    if (!r.label.empty()) Write(r.label + ": ");
+    Write("switch (");
+    if (!r.ins.empty()) EmitExpr(r.ins.back().get());
     Write(") {\n");
     IncIndent();
-    NodeBase* follow = nullptr;
-    auto sit = sw->follow.find("switch");
-    if (sit != sw->follow.end()) follow = sit->second;
-    switch_follow_.push_back(follow);
-    // dexllm#138: a case left by `break` reaches the loop's back edge only
-    // when nothing follows the switch; otherwise a back edge is `continue`.
-    const bool entry_ltail = loop_tail_;
-    loop_tail_ = entry_ltail && FollowEndsBody(follow);
-    const size_t entry_case_depth = case_loop_depth_;
-    NodeBase* default_node = sw->default_case;
-    jumps_.PushSwitch();  // dexllm#139: a bare `break` in a case leaves the switch
-    for (size_t i = 0; i < sw->cases.size(); ++i) {
-        NodeBase* case_node = sw->cases[i];
-        if (visited_.count(case_node)) continue;
-        next_case_ = (i + 1 < sw->cases.size()) ? sw->cases[i + 1] : nullptr;
-        auto keys_it = sw->node_to_case.find(case_node);
-        if (keys_it != sw->node_to_case.end()) {
-            for (int64_t k : keys_it->second) {
-                WriteIndent();
-                Write("case " + std::to_string(k) + ":\n");
-            }
+    for (size_t i = 0; i < r.cases.size(); ++i) {
+        for (int64_t k : r.cases[i].keys) {
+            WriteIndent(); Write("case " + std::to_string(k) + ":\n");
         }
-        // DAD writer.py:398-400 — a case block that IS the default carries the
-        // `default:` label here, and the trailing default emission is skipped.
-        // dexllm#113: without this the shared block was emitted twice (under
-        // its case labels and again under `default:`); dast.cpp ports it.
-        if (case_node == default_node) {
+        if (r.cases[i].is_default) {
             WriteIndent(); Write("default:\n");
-            default_node = nullptr;
         }
-        IncIndent();
-        need_break_ = true;  // dexllm#138: a case starts reachable
-        case_loop_depth_ = loop_follow_.size();
-        VisitNode(case_node);
-        if (need_break_) { WriteIndent(); Write("break"); EndIns(); }
-        else need_break_ = true;
-        DecIndent();
+        WriteBlock(*r.kids[i]);
     }
-    if (default_node && default_node != follow) {
-        WriteIndent(); Write("default:\n");
-        IncIndent(); VisitNode(default_node); DecIndent();
-    }
-    jumps_.Pop();
-    switch_follow_.pop_back();
-    case_loop_depth_ = entry_case_depth;
     DecIndent();
     WriteIndent(); Write("}\n");
-    loop_tail_ = entry_ltail;
-    tail_pos_ = entry_tail;
-    if (follow) VisitNode(follow);
 }
 
-const ScopeIndex* Writer::ScopeIndexFor() {
-    if (!scope_index_) scope_index_ = BuildScopeIndex(*graph_);
-    return scope_index_.get();
-}
-
-void Writer::EmitTry(TryBlock* tb) {
-    // Conservative: returns inside try/catch bodies are kept (a return in a try
-    // followed by a catch, or in a catch, is genuinely early). The try's follow
-    // inherits the tail.
-    const bool entry_tail = tail_pos_;
-    tail_pos_ = false;
-    // dexllm#138: falling off a try or catch body reaches the loop's back
-    // edge only when nothing follows the try; otherwise one is `continue`.
-    const bool entry_ltail = loop_tail_;
-    loop_tail_ = entry_ltail && FollowEndsBody(tb->try_follow);
-    // Beyond-DAD (dexllm#122): a local the try body defines and code outside it
-    // reads is declared BEFORE the try -- Java scopes it to the block.
-    if (graph_) {
-        WriterImpl wi(this);
-        std::vector<NodeBase*> bodies{tb->try_start};
-        for (NodeBase* c : tb->catch_nodes)
-            if (auto* cb = dynamic_cast<CatchBlock*>(c)) bodies.push_back(cb->catch_start);
-        auto stop = [&](NodeBase* n) {
-            if (visited_.count(n) || n == tb->try_follow || n == next_case_) return true;
-            for (auto* st : {&loop_follow_, &if_follow_, &switch_follow_, &try_follow_, &latch_node_})
-                for (NodeBase* f : *st) if (f && f == n) return true;
-            return false;
-        };
-        for (Variable* v : ScopeEscapingDefs(*graph_, *ScopeIndexFor(), bodies, stop)) wi.visit_decl(v);
-    }
+void Writer::WriteTry(const Region& r) {
     WriteIndent(); Write("try {\n");
-    IncIndent();
-    try_follow_.push_back(tb->try_follow);
-    need_break_ = true;  // dexllm#138: reachable after the try if any body is
-    VisitNode(tb->try_start);
-    bool reach = need_break_;
-    DecIndent();
+    WriteBlock(*r.kids[0]);
     WriteIndent(); Write("}");
-    for (NodeBase* catch_n : tb->catch_nodes) {
-        auto* catch_block = dynamic_cast<CatchBlock*>(catch_n);
-        if (!catch_block) continue;
+    for (size_t i = 0; i < r.catches.size(); ++i) {
+        const CatchBlock* catch_block = r.catches[i];
         Write(" catch (");
         // DAD basic_blocks.py:302 visit_exception — if `exception_ins` is set
         // (a MoveExceptionExpression bound to a Variable), visit it so the
         // catch variable is declared as `Type vN`; otherwise write the raw
-        // type string. Previously we always wrote `Type _` which dropped the
-        // variable name and left subsequent uses (e.g. `throw vN`) typed as
-        // `unknownType`.
+        // type string.
         if (catch_block->exception_ins) {
             WriterImpl wi(this); wi.constructor_ = is_constructor_;
             wi.catch_alts_ = &catch_block->catch_alternatives;
@@ -1681,19 +1259,10 @@ void Writer::EmitTry(TryBlock* tb) {
             Write(" _");
         }
         Write(") {\n");
-        IncIndent();
-        need_break_ = true;
-        VisitNode(catch_block->catch_start);
-        reach = reach || need_break_;
-        DecIndent();
+        WriteBlock(*r.kids[i + 1]);
         WriteIndent(); Write("}");
     }
     Write("\n");
-    try_follow_.pop_back();
-    need_break_ = reach;
-    loop_tail_ = entry_ltail;
-    tail_pos_ = entry_tail;
-    if (tb->try_follow) VisitNode(tb->try_follow);
 }
 
 void Writer::VisitIns(const IRFormPtr& ins) {
@@ -1719,16 +1288,6 @@ void Writer::VisitIns(const IRFormPtr& ins) {
         RecordLineAt(line_at_start, op);
 }
 
-// D-3 — representative offset-bearing IR for a condition/loop/switch header.
-// Delegates to CondBlock::repr_ins (virtual), which dispatches the
-// ShortCircuitBlock / LoopBlock / plain-CondBlock cases in one place (the same
-// recovery JSONWriter::pc_map uses). The returned pointer is graph-owned and
-// outlives the call.
-const IRForm* Writer::CondReprIns(CondBlock* node) {
-    return node ? node->repr_ins() : nullptr;
-}
-
-// Kept for backwards-compat; new path uses WriterImpl via VisitIns.
 void Writer::EmitExpr(IRForm* op) {
     if (!op) return;
     WriterImpl wi(this);

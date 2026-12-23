@@ -21,6 +21,7 @@
 #include <array>
 #include <cassert>
 #include <cstring>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -417,12 +418,27 @@ void ComputeLeaders(DecodePass& pass, const dex::Code* code) {
 struct ParsedHandler {
     std::string_view type;     // empty for catch-all
     uint32_t handler_byte_off;
+    uint32_t block_id = UINT32_MAX;  // set by SplitSharedHandlers only
 };
 struct ParsedTry {
     uint32_t start_byte;
     uint32_t end_byte;          // exclusive
     std::vector<ParsedHandler> handlers;
 };
+
+// The first clause that matches is the only one that runs, so one listed after
+// a clause of its own type, or after `Throwable`, never does -- d8 writes both
+// for a nested try-with-resources. DAD keeps it; javac rejects it.
+void DropDeadClauses(std::vector<ParsedHandler>& handlers) {
+    std::vector<ParsedHandler> live;
+    for (const ParsedHandler& h : handlers) {
+        const bool dead = std::any_of(live.begin(), live.end(), [&](const auto& l) {
+            return l.type == h.type || l.type.empty() || l.type == "Ljava/lang/Throwable;";
+        });
+        if (!dead) live.push_back(h);
+    }
+    handlers = std::move(live);
+}
 
 std::vector<ParsedTry> ParseExceptions(const dex::Code* code,
                                        IDexCodeSource& src,
@@ -490,12 +506,32 @@ std::vector<ParsedTry> ParseExceptions(const dex::Code* code,
             ph.handler_byte_off = handler_addr_cu * 2;
             pt.handlers.push_back(ph);
         }
+        DropDeadClauses(pt.handlers);
         result.push_back(std::move(pt));
     }
     return result;
 }
 
 // ─── block splitting ──────────────────────────────────────────────────────
+
+// A try range covers whole blocks (AttachExceptionHandlers looks at a block's
+// start), so a block must not run past the range into code that can throw: that
+// code would join the `try`. DAD splits at a range's start only. What cannot
+// throw stays, a move-result with its invoke among it; so does a monitor-exit,
+// which neither emitter writes.
+void AddTryEndLeaders(DecodePass& pass, const std::vector<ParsedTry>& tries) {
+    for (const auto& pt : tries) {
+        auto it = std::lower_bound(
+            pass.ins.begin(), pass.ins.end(), pt.end_byte,
+            [](const RawIns& ri, uint32_t off) { return ri.byte_off < off; });
+        for (; it != pass.ins.end() && !pass.leader_byte_offs.count(it->byte_off); ++it)
+            if (it->opcode != dex::OP_MONITOR_EXIT &&
+                dex::GetFlagsFromOpcode(it->opcode) & dex::kThrow) {
+                pass.leader_byte_offs.insert(it->byte_off);
+                break;
+            }
+    }
+}
 
 // Compute block_id for a given byte_off; returns UINT32_MAX if not a leader.
 uint32_t FindBlockIdForByteOff(const std::vector<RawBlock>& blocks,
@@ -729,6 +765,81 @@ void ComputeChildEdges(MethodSnapshot& snap, const DecodePass& pass,
     }
 }
 
+// Beyond-DAD: a block is one clause with one list of types, but the VM may enter
+// one handler address by several: two ranges that catch different types there, or
+// one list with another handler in between (`A->h, B->g, C->h`, from d8 sharing
+// equal clauses). Each further way in gets a block of its own, holding the
+// move-exception if the handler has one, that runs on into the shared code.
+using HandlerTypes = std::set<std::string_view>;
+
+struct Clause {
+    uint32_t handler_byte_off;
+    HandlerTypes types;
+    size_t count = 0;  // handlers of the list it stands for
+};
+
+std::vector<Clause> ClausesOf(const ParsedTry& pt) {
+    std::vector<Clause> out;
+    for (const auto& ph : pt.handlers) {
+        if (out.empty() || out.back().handler_byte_off != ph.handler_byte_off)
+            out.push_back({ph.handler_byte_off, {}});
+        out.back().types.insert(ph.type);
+        ++out.back().count;
+    }
+    // A catch-all catches everything, whatever stands before it.
+    for (Clause& c : out)
+        if (c.types.count({})) c.types = {{}};
+    return out;
+}
+
+std::map<uint32_t, std::vector<HandlerTypes>> SharedHandlers(
+    const std::vector<ParsedTry>& tries) {
+    std::map<uint32_t, std::vector<HandlerTypes>> ways;
+    for (const auto& pt : tries)
+        for (Clause& c : ClausesOf(pt)) {
+            auto& w = ways[c.handler_byte_off];
+            if (std::find(w.begin(), w.end(), c.types) == w.end())
+                w.push_back(std::move(c.types));
+        }
+    std::erase_if(ways, [](const auto& e) { return e.second.size() < 2; });
+    return ways;
+}
+
+void SplitSharedHandlers(MethodSnapshot& snap, std::vector<ParsedTry>& tries,
+                         const std::map<uint32_t, std::vector<HandlerTypes>>& shared) {
+    std::map<std::pair<uint32_t, HandlerTypes>, uint32_t> entry;
+    for (const auto& [off, ways] : shared) {
+        const uint32_t id = FindBlockIdForByteOff(snap.blocks, off);
+        if (id == UINT32_MAX) continue;
+        for (size_t k = 1; k < ways.size(); ++k) {
+            RawBlock blk = snap.blocks[id];
+            if (blk.ins.empty() || blk.ins.front().opcode != dex::OP_MOVE_EXCEPTION) {
+                blk.ins = {};
+                blk.last_length_bytes = 0;
+                blk.payloads.clear();
+                blk.childs = {{ChildEdge::Kind::Fallthrough, id}};
+            }
+            blk.name += "-" + std::to_string(k);
+            entry[{off, ways[k]}] = static_cast<uint32_t>(snap.blocks.size());
+            snap.blocks.push_back(std::move(blk));
+        }
+    }
+    for (auto& pt : tries) {
+        size_t at = 0;
+        for (const Clause& c : ClausesOf(pt)) {
+            const auto it = entry.find({c.handler_byte_off, c.types});
+            for (size_t k = 0; k < c.count; ++k, ++at)
+                if (it != entry.end()) pt.handlers[at].block_id = it->second;
+        }
+    }
+}
+
+uint32_t HandlerBlockId(const MethodSnapshot& snap, const ParsedHandler& ph) {
+    return ph.block_id != UINT32_MAX
+               ? ph.block_id
+               : FindBlockIdForByteOff(snap.blocks, ph.handler_byte_off);
+}
+
 void AttachExceptionHandlers(MethodSnapshot& snap,
                              const std::vector<ParsedTry>& tries) {
     // Build per-block handler lists by checking which try-ranges cover each
@@ -737,8 +848,7 @@ void AttachExceptionHandlers(MethodSnapshot& snap,
         for (const auto& pt : tries) {
             if (blk.start_byte >= pt.start_byte && blk.start_byte < pt.end_byte) {
                 for (const auto& ph : pt.handlers) {
-                    uint32_t handler_id =
-                        FindBlockIdForByteOff(snap.blocks, ph.handler_byte_off);
+                    uint32_t handler_id = HandlerBlockId(snap, ph);
                     if (handler_id != UINT32_MAX) {
                         blk.exception_handlers.push_back(
                             {ph.type, handler_id});
@@ -753,8 +863,7 @@ void AttachExceptionHandlers(MethodSnapshot& snap,
         er.start_byte = pt.start_byte;
         er.end_byte = pt.end_byte;
         for (const auto& ph : pt.handlers) {
-            uint32_t handler_id =
-                FindBlockIdForByteOff(snap.blocks, ph.handler_byte_off);
+            uint32_t handler_id = HandlerBlockId(snap, ph);
             if (handler_id != UINT32_MAX) {
                 er.handlers.push_back({ph.type, handler_id});
             }
@@ -837,7 +946,8 @@ MethodSnapshotBuilder::Build(IDexCodeSource& source,
     // 2. Compute leaders.
     ComputeLeaders(pass, code);
 
-    // 3. Parse exception table; handler entries are also leaders.
+    // 3. Parse exception table; handler entries and range ends are also
+    // leaders.
     auto tries = ParseExceptions(code, source, dex_id,
                                  source.GetDexImageRange(dex_id).second);
     for (const auto& pt : tries) {
@@ -845,6 +955,16 @@ MethodSnapshotBuilder::Build(IDexCodeSource& source,
         for (const auto& ph : pt.handlers) {
             pass.leader_byte_offs.insert(ph.handler_byte_off);
         }
+    }
+    AddTryEndLeaders(pass, tries);
+    const auto shared = SharedHandlers(tries);
+    for (const auto& [off, ways] : shared) {
+        const auto it = std::lower_bound(
+            pass.ins.begin(), pass.ins.end(), off,
+            [](const RawIns& ri, uint32_t o) { return ri.byte_off < o; });
+        // Not always AT `off`: a handler may point inside an instruction (dexllm#77).
+        if (it != pass.ins.end() && it->opcode == dex::OP_MOVE_EXCEPTION && it + 1 != pass.ins.end())
+            pass.leader_byte_offs.insert((it + 1)->byte_off);
     }
 
     // 4. Finalize ins_storage (pointer-stable from here).
@@ -860,6 +980,8 @@ MethodSnapshotBuilder::Build(IDexCodeSource& source,
 
     // 6. Compute CFG edges and attach payloads.
     ComputeChildEdges(*snap, pass, code, handler_offs);
+
+    SplitSharedHandlers(*snap, tries, shared);
 
     // 7. Attach exception handlers per block + aggregate method-level.
     AttachExceptionHandlers(*snap, tries);

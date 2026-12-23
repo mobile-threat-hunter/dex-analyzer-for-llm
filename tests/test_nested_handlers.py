@@ -15,12 +15,7 @@ edge -- and again when SplitIfNodes splits a handler that opens with an
 ``if`` -- so such a clause could name another handler's type. The clause now names the try table's
 own type for that handler block.
 
-The fixture is authored smali (``tests/data/nested-handlers.smali``). The
-pinned clauses are the try table's TYPES, not a claim that the try SCOPING is
-right: ``innerCatch`` renders the inner and outer catch as siblings, and
-``partlyNested`` hangs the catch-all on a try it does not cover. Both are the
-pre-existing try-follow scoping, the same on the pre-fix build; what this
-change adds is that the handler code is there at all.
+The fixture is authored smali (``tests/data/nested-handlers.smali``).
 """
 
 from __future__ import annotations
@@ -57,14 +52,17 @@ CLAUSES = {
         "catch (java.io.IOException _)",
         "catch (IllegalStateException _)",
     ],
-    # two tries share a handler and only one is inside an enclosing try: one
-    # covered thrower is enough to keep the handler
+    # two tries share a handler and only one is inside an enclosing try; the
+    # catch-all also covers the handler's own code
     "partlyNested()V": [
-        "catch (java.io.IOException v0)",
-        "catch (Throwable v1)",
+        "catch (java.io.IOException v0_e)",
+        "catch (java.io.IOException v0_e1)",
+        "catch (Throwable v1_e2)",
+        "catch (Throwable v1_e3)",
     ],
-    # CONTROLS: the $SwitchMap chain and a self-covering catch-all stay skipped
-    "switchMap()V": ["catch (NoSuchFieldError _)"],
+    # the $SwitchMap chain: siblings, each try with its own clause
+    "switchMap()V": ["catch (NoSuchFieldError _)", "catch (NoSuchFieldError _)"],
+    # CONTROL: a self-covering catch-all stays skipped
     "selfCatchAll(Ljava/lang/Object;)V": [],
 }
 
@@ -99,13 +97,16 @@ def test_a_nested_handler_keeps_its_code(dk, method):
         assert stmt in lines, (method, stmt)
 
 
-def test_the_switchmap_chain_is_not_restructured(dk):
-    """The control the narrowing exists for: removing DAD's skip outright
-    nests each of these tries inside the previous one's catch."""
+def test_the_switchmap_chain_is_a_row_of_siblings(dk):
+    """A try whose handler IS the next try's first block: neither nested in the
+    previous one's catch nor left out of its own try."""
     text = dk.decompile_method("LC;->switchMap()V")
     lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
     assert lines[lines.index("{") + 1 :] == [
+        "try {",
         "C.a();",
+        "} catch (NoSuchFieldError _) {",
+        "}",
         "try {",
         "C.b();",
         "} catch (NoSuchFieldError _) {",

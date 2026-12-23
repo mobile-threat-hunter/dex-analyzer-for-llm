@@ -84,6 +84,9 @@ add_library(dexkit_dad STATIC
     native/dad_cpp/opcode_ins.cpp
     native/dad_cpp/dataflow.cpp
     native/dad_cpp/control_flow.cpp
+    native/dad_cpp/region.cpp
+    native/dad_cpp/flow.cpp
+    native/dad_cpp/restructure.cpp
     native/dad_cpp/dast.cpp
     native/dad_cpp/writer.cpp
     native/dad_cpp/decompile.cpp

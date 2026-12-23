@@ -34,23 +34,24 @@ CLAUSES = {
     # the catch variable is unused, so it never reaches SplitVariables; a
     # String is the last write (the clause rule)
     "deadCatch()Ljava/lang/String;": ["catch (java.io.IOException v0)"],
-    "catchAll()Ljava/lang/Object;": ["catch (Throwable v0_1)"],
+    "catchAll()Ljava/lang/Object;": ["catch (Throwable v0_0)"],
     # one register, two handlers that merge: each clause names its own
     "mergedHandlers()V": [
         "catch (java.io.IOException v0)",
         "catch (IllegalStateException v0)",
     ],
+    # a variable also written outside the clause: the clause binds its own name
     "nullThenTwoHandlers()V": [
-        "catch (java.io.IOException v0)",
-        "catch (IllegalStateException v0)",
+        "catch (java.io.IOException v0_e)",
+        "catch (IllegalStateException v0_e1)",
     ],
     "nullThenTwoHandlersSplit()V": [
-        "catch (java.io.IOException v0_1)",
-        "catch (IllegalStateException v0_1)",
+        "catch (java.io.IOException v0_1_e)",
+        "catch (IllegalStateException v0_1_e1)",
     ],
     "primCatch()I": ["catch (java.io.IOException v0)"],
-    "stringAndCatch()V": ["catch (java.io.IOException v0_1)"],
-    "intAndCatch()V": ["catch (java.io.IOException v0_1)"],
+    "stringAndCatch()V": ["catch (java.io.IOException v0_1_e)"],
+    "intAndCatch()V": ["catch (java.io.IOException v0_1_e)"],
 }
 
 # the variable a null and two handler types reach is either exception: the
@@ -61,8 +62,8 @@ DECLARATIONS = {
     # a real def of another type merged with a handler keeps its own type: the
     # handler type wins only over null (adversarial review: `IOException v0_1 =
     # 7` and `IOException v0_1 = "s"` before this rule)
-    "stringAndCatch()V": 'String v0_1 = "s";',
-    "intAndCatch()V": "int v0_1 = 7;",
+    "stringAndCatch()V": "String v0_1;",
+    "intAndCatch()V": "int v0_1;",
 }
 
 _CATCH = re.compile(r"catch \([\w.$\[\]]+ (?:v\w+|_)\)")

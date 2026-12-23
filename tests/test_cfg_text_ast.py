@@ -1,8 +1,8 @@
 """The Java text and the AST agree on control flow (dexllm#113).
 
-Both emitters walk the same structured graph; the AST one (dast.cpp) is a
-port of DAD's dast.py and the text one (writer.cpp) of DAD's writer.py. The
-text Writer had two porting gaps the AST did not:
+Both emitters render one plan of the structured graph (region.cpp); the AST one
+(dast.cpp) began as a port of DAD's dast.py, the text one (writer.cpp) of DAD's
+writer.py. The text walk had two porting gaps the AST one did not:
 
 * an `if` with NO follow folded into the follow path, so the false arm was
   skipped when already visited -- but a ReturnBlock is re-emitted at every
@@ -184,13 +184,13 @@ def test_the_corpus_method_the_issue_was_filed_on(loadable_apks):
     assert _text_returns(text) == _ast_returns(ast["body"]) == 3, text
 
 
-def test_the_writer_ports_both_dad_branches():
+def test_the_planner_ports_both_dad_branches():
     """Source pin: the follow-less branch returns before the follow path, and
     the switch loop consumes the default it labels."""
-    src = (ROOT / "native/dad_cpp/writer.cpp").read_text()
-    body = src[src.index("void Writer::EmitIf(") : src.index("void Writer::EmitLoop(")]
+    src = (ROOT / "native/dad_cpp/region.cpp").read_text()
+    body = src[src.index("::PlanIf(") : src.index("::PlanLoop(")]
     nf = body.index("if (follow == nullptr) {")
     assert nf < body.index("if_follow_.push_back(follow)")
-    sw = src[src.index("void Writer::EmitSwitch(") : src.index("void Writer::EmitTry(")]
+    sw = src[src.index("::PlanSwitch(") : src.index("::PlanTry(")]
     assert "if (case_node == default_node) {" in sw
     assert "default_node = nullptr;" in sw

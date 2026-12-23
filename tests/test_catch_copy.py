@@ -28,8 +28,8 @@ FIXTURE = DATA / "catch-copy.dex"
 
 # Every declaration of a local, as rendered. Two of these are REFUSALS
 # (orString / orCall): a String reaches the version on the other path, so the
-# pass leaves it, and the `String` they read is the pre-existing multi-def rule's
-# answer for a genuine String / IOException merge, not this change's.
+# pass leaves it, and the one type they read is the pre-existing multi-def
+# rule's answer for a genuine String / IOException merge, not this change's.
 DECLS = {
     # the issue's shape: v1 is last written with a String on the joined path
     "stale()V": ["java.io.IOException v0_1 = v0_0;"],
@@ -37,13 +37,13 @@ DECLS = {
     # common supertype needs the class hierarchy (see subtypes). The
     # `IllegalStateException` is the pre-existing move-source answer, and it is
     # wrong for the IOException arm -- recorded, not this change's
-    "twoHandlers()V": ["IllegalStateException v1_2;"],
+    "twoHandlers()V": ["IllegalStateException v1_1;"],
     "withNull()V": ["java.io.IOException v1_0 = null;"],
     # the loop after the handler is rendered since dexllm#134: the copies are
     # declared inside it, with the handler type
-    "loop()V": ["java.io.IOException v1 = v0_1;", "java.io.IOException v2_1 = v1;"],
+    "loop()V": ["java.io.IOException v1 = v0_0;", "java.io.IOException v2_1 = v1;"],
     "orString()V": ["String v1;"],
-    "orCall()V": ["String v1_1;"],
+    "orCall()V": ["java.io.IOException v1_0;"],
     # a parameter reaches it: the parameter's type, as before
     "orParam(Ljava/lang/Throwable;)V": ["Throwable v1_0 = p2;"],
     # every register last written with a String on the joined path; the copy
@@ -76,12 +76,12 @@ DECLS = {
     # a loop head copy whose catch source is defined later in the loop
     # FileNotFoundException + IOException passed on as an IOException: a
     # Throwable here would stop compiling, so the pass leaves it
-    "subtypes()V": ["java.io.IOException v1_2;"],
+    "subtypes()V": ["java.io.IOException v1_1;"],
     # a loop-head copy whose source copy comes later, over the back edge (the
     # pre-fix build declared v1_1 `String`)
     "loopBack()V": [
         "java.io.IOException v2_0 = null;",
-        "java.io.IOException v0 = null;",
+        "java.io.IOException v0;",
         "java.io.IOException v1_1 = v2_0;",
     ],
     "loopCarry()V": [

@@ -567,14 +567,15 @@ reach one).
 | `// no instructions` | the method HAS a code item with nothing decodable in it, so there is no body to emit — without the marker the signature-only form is indistinguishable from `abstract`/`native`, which differ only by a modifier (dexllm#73) |
 | `// entry is not at offset 0` | the code item opens with a switch/fill-array payload, so the body starts at the first decodable instruction instead of where a VM enters. Such a method cannot execute at all, so what is rendered is a reinterpretation (dexllm#75) |
 | `// control enters at a non-instruction offset` | a basic-block LEADER — a branch/switch target, a try-range start or a handler address — points into payload data or into the TAIL of a multi-unit instruction, so the block is read from the first instruction at or after it and falls through when it holds none (dexllm#77) |
+| `// control flow differs from the bytecode` | no Java layout reproduces the method's jumps, so the body shown runs differently from the code: a loop entered at more than one place (irreducible; Kotlin coroutine state machines are the common case), or a method past the layout's size limits (dexllm#142) |
 
-The first is EXCLUSIVE with the other two (it needs a code item with no
-decodable instruction at all, which the other two conditions cannot then hold
-for). **The second and third are independent** and a method can carry both: one
-needs the FIRST instruction not to be at byte 0, the other needs a LEADER off an
-instruction boundary, and neither implies the other.
+The first is EXCLUSIVE with the others (it needs a code item with no
+decodable instruction at all, which the other conditions cannot then hold
+for). **The others are independent** and a method can carry more than one: the
+second needs the FIRST instruction not to be at byte 0, the third needs a LEADER off
+an instruction boundary, the fourth is about the jumps between blocks that are read.
 
-The last two are crafted-input shapes: across the bundled corpus, the committed
+The second and third are crafted-input shapes: across the bundled corpus, the committed
 fixtures, `art/test/dexdump`, `tools/dexter/testdata` and the four ART fuzzer
 corpora, no method begins its body with a payload and none has a leader off an
 instruction boundary. The first is NOT — the unmodified AOSP file
@@ -809,7 +810,7 @@ dk.decompile_method_ast(M).keys()
 | `param_types` | `list[str]` | `['Landroid/content/Context;', 'I']` |
 | `access_flags` | `list[str]` | `['public', 'static']` |
 | `source` | `str` | Java text (omitted body if `include_source=False`) |
-| `ast` | `dict` | keys `{triple, flags, ret, params, comments, body}` — the DAD `get_ast()` nested-list tree (50+ node types). `comments` is `[]` in DAD and stays `[]` here except for the dexllm#75 and dexllm#77 markers, which it carries WITHOUT the leading `// ` (e.g. `['entry is not at offset 0']`, and both when a method earns both) so an `include_source=False` consumer can see the reinterpretation too |
+| `ast` | `dict` | keys `{triple, flags, ret, params, comments, body}` — the DAD `get_ast()` nested-list tree (50+ node types). `comments` is `[]` in DAD and stays `[]` here except for the dexllm#75, dexllm#77 and dexllm#142 markers, which it carries WITHOUT the leading `// ` (e.g. `['entry is not at offset 0']`, and each one a method earns) so an `include_source=False` consumer can see the reinterpretation too |
 | `pc_map` | `list[tuple[int,int]]` | `(statement_seq, byte_off)` — sidechannel kept OUT of `ast` |
 
 **A catch declaration's type can be a union (dexllm#132).** A `TryStatement`'s
@@ -824,17 +825,21 @@ still carries the `UnionType`.
 
 **A loop and a jump can carry a label (dexllm#139, dexllm#141).** DAD's
 statement nodes have a label slot that DAD always leaves `null`: a
-`WhileStatement` / `DoStatement`'s second element and a `JumpStatement`'s third.
-dexllm fills both when a bare jump would name the wrong construct — a loop exit
-written inside a `switch` nested in the loop (a bare `break` leaves only the
-switch), or a back edge to an OUTER loop's header (a bare `continue` restarts
-the innermost one). The text reads `loop0: while (...) {` and `break loop0;` /
-`continue loop0;`; the AST reads `['WhileStatement', 'loop0', ...]` and
-`['JumpStatement', 'break', 'loop0']`. Labels are `loopN`, numbered per method
-in the order the walk first needs one, and a loop no labeled jump names carries
-none. A consumer that ignored the slot because it was always `null` must now
-read it: `['JumpStatement', 'break', 'loop0']` does not leave the innermost
-construct.
+`WhileStatement` / `DoStatement`'s second element and a `JumpStatement`'s
+third. dexllm fills both when a bare jump would name the wrong construct — a
+loop exit written inside a `switch` nested in the loop (a bare `break` leaves
+only the switch), or a back edge to an OUTER loop's header (a bare `continue`
+restarts the innermost one). Since dexllm#142 a jump can also name a `switch`
+it leaves from inside another one, and a labeled block, which is written where
+code is shared by paths no `if` / loop / `try` joins (a handler and a branch,
+two handlers, two `case`s): `block0: { ... break block0; ... }`. The label is
+the second element there too, of a `SwitchStatement` and a `BlockStatement`.
+The text reads `loop0: while (...) {` and `break loop0;` / `continue loop0;`;
+the AST reads `['WhileStatement', 'loop0', ...]` and
+`['JumpStatement', 'break', 'loop0']`. Labels are `loopN`, `switchN` and `blockN`, each numbered
+per method, and a loop or switch no labeled jump names carries none. A consumer
+that ignored the slot because it was always `null` must now read it:
+`['JumpStatement', 'break', 'loop0']` does not leave the innermost construct.
 
 ---
 

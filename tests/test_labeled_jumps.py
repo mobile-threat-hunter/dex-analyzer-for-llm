@@ -34,25 +34,26 @@ DEBUG = DATA / "labeled-jumps-debug.dex"
 CORPUS = pathlib.Path(__file__).parent.parent / "test_apk" / "APK"
 
 BODIES = {
+    # Its `break loop0;` went when v0's scope was checked: the text after the
+    # loop read a variable declared in it.
     (SMALI, "LT;->issue()V"): [
-        "loop0: while(true) {",
+        "while(true) {",
         "int v0 = T.n();",
         "switch (v0) {",
         "case 1:",
         "T.a();",
-        "break;",
+        "continue;",
         "case 2:",
-        "if (T.t(v0)) {",
-        "break loop0;",
+        "if (!T.t(v0)) {",
+        "continue;",
         "}",
-        "break;",
+        "T.add(v0);",
+        "return;",
         "default:",
         "T.b();",
         "return;",
         "}",
         "}",
-        "T.add(v0);",
-        "return;",
     ],
     (SMALI, "LT;->pretest()V"): [
         "loop0: while (T.c()) {",
@@ -74,22 +75,25 @@ BODIES = {
         "T.a();",
         "return;",
     ],
-    # A do-while: its label is on `do`, and the latch is written after the body.
     (SMALI, "LT;->doSwitch()V"): [
-        "loop0: do {",
-        "int v0 = T.n();",
+        "int v0;",
+        "do {",
+        "v0 = T.n();",
         "switch (v0) {",
         "case 1:",
         "T.a();",
         "break;",
         "case 2:",
         "if (T.t(v0)) {",
-        "break loop0;",
-        "}",
+        "T.add(v0);",
+        "return;",
+        "} else {",
         "T.b();",
         "break;",
+        "}",
         "default:",
         "T.b();",
+        "break;",
         "}",
         "} while(T.c());",
         "T.add(v0);",
@@ -204,7 +208,7 @@ UNLABELED = [
 
 _LABEL = re.compile(r"\bloop\d+\b")
 _JUMP = re.compile(r"\b(break|continue) (loop\d+);")
-_ANY_JUMP = re.compile(r"\b(break|continue)(?: (loop\d+))?;")
+_ANY_JUMP = re.compile(r"\b(break|continue)(?: (\w+))?;")
 _HEADER = re.compile(r"^\s*(loop\d+): (?:while|do)\b")
 
 
@@ -273,7 +277,8 @@ def _ast_jumps(node, acc):
             acc[f"{node[1]} {node[2] or ''}".rstrip()] += 1
         if (
             node
-            and node[0] in ("WhileStatement", "DoStatement")
+            and node[0]
+            in ("WhileStatement", "DoStatement", "SwitchStatement", "BlockStatement")
             and node[1] is not None
         ):
             acc[f"label {node[1]}"] += 1
@@ -287,7 +292,9 @@ def _text_jumps(text):
     acc = collections.Counter(
         f"{k} {lab}".rstrip() for k, lab in _ANY_JUMP.findall(text)
     )
-    acc.update(f"label {lab}" for lab in re.findall(r"(loop\d+): (?:while|do)", text))
+    acc.update(
+        f"label {lab}" for lab in re.findall(r"(\w+): (?:while|do|switch|\{)", text)
+    )
     return acc
 
 
@@ -306,7 +313,7 @@ def test_text_and_ast_name_the_same_labels(kits) -> None:
 def test_the_ast_uses_the_existing_label_slots(kits) -> None:
     """DAD's statement nodes carry a label slot it always leaves null: a loop's
     second element, a jump's third."""
-    body = kits[SMALI].decompile_method_ast("LT;->issue()V")["ast"]["body"]
+    body = kits[SMALI].decompile_method_ast("LT;->pretest()V")["ast"]["body"]
     found = []
 
     def walk(n):
@@ -342,9 +349,7 @@ def test_javac_accepts_every_label(kits, tmp_path) -> None:
         text=True,
     )
     errors = re.findall(r"error: (.*)", r.stderr)
-    # T.issue() and T.doSwitch() declare v0 inside the loop and read it
-    # after: the scope defect is pre-existing and not a jump.
-    assert errors == ["cannot find symbol"] * 2, r.stderr
+    assert errors == [], r.stderr
 
 
 def test_the_fixture_verifies() -> None:
@@ -352,17 +357,17 @@ def test_the_fixture_verifies() -> None:
         assert all(r["valid"] for r in dexllm.verify(str(f))), f
 
 
-def test_a_backward_true_branch_to_an_outer_head_stays_a_continue(kits) -> None:
-    """EmitIf swaps an if whose true branch jumps backward; beside a
-    false-branch follow it must not when that branch is a ``continue`` -- to the
-    innermost header (dexllm#138) or to an OUTER one. Without the outer half the
-    ``continue loop0;`` is lost and the if is left empty. Reduced from fuzz
-    seed 8; the shape needs ``d8 --debug``, hence the separate dex."""
+def test_an_outer_continue_in_a_folded_if_is_kept(kits) -> None:
+    """An ``if`` whose one branch jumps back to an OUTER header, beside a follow
+    on the other: DAD's swap lost the jump and left the ``if`` empty. Reduced
+    from fuzz seed 8; the shape needs ``d8 --debug``, hence the separate dex.
+    Since dexllm#142 the inner loop's test leaves it first, so the header the
+    ``continue`` names is the innermost one again."""
     text = kits[DEBUG].decompile_method("LLabeledJumpsDebug;->swapOuterHead()V")
     lines = [s.strip() for s in text.split("\n") if s.strip()]
-    start = lines.index("loop0: while(true) {")
-    assert lines[start : start + 20] == [
-        "loop0: while(true) {",
+    start = lines.index("while(true) {")
+    assert lines[start : start + 25] == [
+        "while(true) {",
         "if (!LabeledJumpsDebug.c()) {",
         "v16 = 17;",
         "} else {",
@@ -370,16 +375,21 @@ def test_a_backward_true_branch_to_an_outer_head_stays_a_continue(kits) -> None:
         "while(true) {",
         "v16 = 17;",
         "if (v0_3 >= LabeledJumpsDebug.n()) {",
-        "if (!LabeledJumpsDebug.c()) {",
-        "continue loop0;",
-        "}",
-        "} else {",
-        "LabeledJumpsDebug.h(3);",
-        "if (LabeledJumpsDebug.c()) {",
         "break;",
         "}",
+        "LabeledJumpsDebug.h(3);",
+        "if (!LabeledJumpsDebug.c()) {",
         "v0_3++;",
+        "} else {",
+        "return;",
+        "}",
+        "}",
+        "if (!LabeledJumpsDebug.c()) {",
         "continue;",
+        "}",
+        "}",
+        "if (LabeledJumpsDebug.c()) {",
+        "break;",
         "}",
         "}",
     ], text

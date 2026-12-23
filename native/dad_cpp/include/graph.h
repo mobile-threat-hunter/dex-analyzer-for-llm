@@ -84,7 +84,9 @@ public:
     void add_edge(NodeBase* e1, NodeBase* e2);
     // DAD: graph.py:81 add_catch_edge — propagates catch_type via
     // BasicBlock::set_catch_type. Both endpoints must be BasicBlock instances.
-    void add_catch_edge(NodeBase* e1, NodeBase* e2);
+    // The order of a block's catch edges is the order the VM tries its handlers
+    // in, so an e2 that stands in for `replaced` takes its place.
+    void add_catch_edge(NodeBase* e1, NodeBase* e2, NodeBase* replaced = nullptr);
     // DAD: graph.py:93 remove_node — purges from all edge tables, nodes,
     // and rpo. We do NOT delete the node object (DAD does `del node` which
     // is a Python no-op since other refs may exist; ownership stays with the
@@ -132,6 +134,10 @@ public:
         nodes.push_back(raw);
         return raw;
     }
+
+    // Beyond-DAD: the control flow before structuring (flow.h); null when no
+    // one captured it.
+    std::shared_ptr<const struct Flow> flow;
 
     // Public state — DAD treats these as public attributes.
     NodeBase* entry = nullptr;

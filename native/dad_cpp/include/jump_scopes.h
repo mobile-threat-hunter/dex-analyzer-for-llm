@@ -9,10 +9,8 @@
 //   * a back edge to an OUTER loop's header -- a bare `continue` restarts the
 //     innermost loop (dexllm#141).
 //
-// The text Writer and the AST JSONWriter keep one of these each and ask it the
-// same questions in the same walk order, so both name the same labels. A label
-// is `loopN`, numbered in the order the walk first needs one; a loop nothing
-// jumps to by label carries none.
+// A label is `loopN`, numbered in the order the walk (region.cpp) first needs
+// one; a loop nothing jumps to by label carries none.
 #pragma once
 
 #include <string>
@@ -22,15 +20,25 @@
 
 namespace dexkit::dad {
 
+struct Region;
+
 class JumpScopes {
 public:
+    // The jump to write, and the loop or switch it leaves or restarts.
+    struct Jump {
+        std::string text;
+        const Region* target = nullptr;
+        bool is_continue = false;
+    };
     // A loop body: `follow` is its exit, `head` the node a back edge reaches as
     // `continue` (nullptr for a do-while, whose back edge is its latch).
-    void PushLoop(NodeBase* follow, NodeBase* head) {
-        frames_.push_back({true, follow, head, -1});
+    void PushLoop(NodeBase* follow, NodeBase* head, const Region* region) {
+        frames_.push_back({true, follow, head, region, -1});
     }
     // A switch's cases: a bare `break` inside leaves the switch.
-    void PushSwitch() { frames_.push_back({false, nullptr, nullptr, -1}); }
+    void PushSwitch(const Region* region) {
+        frames_.push_back({false, nullptr, nullptr, region, -1});
+    }
     // Pops a frame; returns its label ("" when nothing jumped to it by label).
     std::string Pop() {
         const int l = frames_.back().label;
@@ -40,12 +48,17 @@ public:
 
     // The statement leaving the innermost loop (its exit is `follow`): a bare
     // `break` unless a switch sits between, which a bare one would leave.
-    std::string Break(NodeBase* follow) {
+    Jump Break(NodeBase* follow) {
         const int i = InnermostLoop();
         if (i < 0 || frames_[i].follow != follow ||
             i == static_cast<int>(frames_.size()) - 1)
-            return "break";
-        return "break " + Label(i);
+            return LeaveInnermost();
+        return {"break " + Label(i), frames_[i].region, false};
+    }
+
+    // A bare `break` out of the innermost loop or switch.
+    Jump LeaveInnermost() const {
+        return {"break", frames_.empty() ? nullptr : frames_.back().region, false};
     }
 
     // True when `node` is the header of a loop OUTSIDE the innermost one.
@@ -53,9 +66,10 @@ public:
 
     // The statement for a back edge to the header `head` of an enclosing loop:
     // a bare `continue` for the innermost loop (a switch does not capture it).
-    std::string Continue(NodeBase* head) {
+    Jump Continue(NodeBase* head) {
         const int i = OuterLoopWithHead(head);
-        return i < 0 ? std::string("continue") : "continue " + Label(i);
+        if (i >= 0) return {"continue " + Label(i), frames_[i].region, true};
+        return {"continue", frames_[InnermostLoop()].region, true};
     }
 
 private:
@@ -63,6 +77,7 @@ private:
         bool loop;
         NodeBase* follow;
         NodeBase* head;
+        const Region* region;
         int label;
     };
     static std::string Name(int n) { return "loop" + std::to_string(n); }

@@ -118,9 +118,8 @@ BODIES = {
         "}",
         "return;",
     ],
-    # a back edge inside a try body with join code after it. (That join code
-    # is written inside the try and the catch's path to it is lost: the
-    # pre-existing try scoping, the same before this change.)
+    # a back edge inside a try body, and join code after it that the try does
+    # not cover: the catch reaches it too
     "tryJoin()V": [
         "while(true) {",
         "int v0 = L.n();",
@@ -128,14 +127,13 @@ BODIES = {
         "break;",
         "}",
         "try {",
-        "if (L.t(v0)) {",
-        "L.a();",
-        "} else {",
+        "if (!L.t(v0)) {",
         "continue;",
         "}",
-        "L.b();",
+        "L.a();",
         "} catch (RuntimeException v1) {",
         "}",
+        "L.b();",
         "}",
         "return;",
     ],
@@ -194,27 +192,28 @@ BODIES = {
     "noExit()V": [
         "while(true) {",
         "L.a();",
-        "// Both branches of the condition point to the same code.",
-        "// if (L.n() == 0) {",
-        "// }",
+        # both branches go the same way, but the test is a call
+        "if (L.n() == 0) {",
+        "}",
         "}",
     ],
-    # a back edge through a handler (the try is structured around the loop): left
-    # to DAD -- this do-while is
-    # wrong, and unchanged; what is pinned is that no `continue` appears in it
+    # a back edge through a handler: the test is the handler's, so leaving the
+    # try body normally loops without it
     "handlerLatch()Z": [
-        "do {",
+        "while(true) {",
         "int v0_0 = L.n();",
+        "try {",
         "if (v0_0 != 0) {",
         "return true;",
         "} else {",
-        "try {",
         "L.a();",
+        "}",
         "} catch (RuntimeException v1) {",
-        "}",
-        "}",
-        "} while(L.t(v0_0));",
+        "if (!L.t(v0_0)) {",
         "return false;",
+        "}",
+        "}",
+        "}",
     ],
     # a case ending in `continue` takes no `break`
     "caseContinue()V": [
@@ -282,14 +281,16 @@ BODIES = {
         "L.b();",
         "return;",
     ],
-    # a loop in a case: the `v0 == 0` exit into the switch's join is lost --
-    # pre-existing and unchanged; pinned for the `return;` after the loop
+    # a loop in a case with two exits, one into the switch's join. The join's
+    # tail is written at both places it is reached from
     "loopInCase(I)V": [
         "switch (p2) {",
         "case 1:",
         "while(true) {",
         "int v0 = L.n();",
         "if (v0 == 0) {",
+        "L.b();",
+        "return;",
         "} else {",
         "if (!L.t(v0)) {",
         "break;",
@@ -300,6 +301,8 @@ BODIES = {
         "return;",
         "case 2:",
         "L.add(p2);",
+        "break;",
+        "default:",
         "break;",
         "}",
         "L.b();",
@@ -336,24 +339,28 @@ BODIES = {
         "L.b();",
         "return;",
     ],
-    # a handler-latch loop keeps DAD's do-while (wrong, unchanged); its mid-body
-    # back edge must not become a `continue`, which would jump to the test
+    # a handler latch and a mid-body back edge: the back edge goes to the header,
+    # not to the handler's test
     "handlerLatchMid()V": [
-        "do {",
+        "while(true) {",
         "int v0 = L.n();",
+        "try {",
         "if (v0 != 0) {",
         "break;",
         "}",
-        "try {",
         "if (L.t(v0)) {",
-        "if (L.t2(v0)) {",
-        "L.a();",
+        "if (!L.t2(v0)) {",
+        "continue;",
         "}",
+        "L.a();",
         "}",
         "L.b();",
         "} catch (RuntimeException v1) {",
+        "if (!L.t2(v0)) {",
+        "break;",
         "}",
-        "} while(L.t2(v0));",
+        "}",
+        "}",
         "return;",
     ],
     # delta review: the arm that falls into the next case keeps falling; the
@@ -397,25 +404,29 @@ BODIES = {
         "}",
         "return;",
     ],
-    # a loop in a case left straight into the next case: no arm takes a `break`,
-    # which would leave the loop. (The next case is inlined into the arm and its
-    # label lost -- next_case_ is not a stack; pre-existing.)
+    # a loop in a case left straight into the next case: a bare `break` there
+    # would leave only the loop, so the exit is labeled and falls into case 1
     "loopToNextCase(I)V": [
         "switch (p2) {",
         "case 0:",
+        "block0: {",
         "while (L.t(p2)) {",
-        "if (L.t2(p2)) {",
-        "L.a();",
-        "} else {",
-        "L.c();",
+        "if (!L.t2(p2)) {",
+        "break block0;",
         "}",
+        "L.a();",
         "}",
         "L.b();",
+        "break;",
+        "}",
+        "case 1:",
+        "L.c();",
         "break;",
         "case 2:",
         "L.add(p2);",
         "break;",
         "default:",
+        "break;",
         "}",
         "return;",
     ],
@@ -428,7 +439,7 @@ BODIES = {
     ],
 }
 
-_JUMP = re.compile(r"^\s*(break|continue);$", re.M)
+_JUMP = re.compile(r"^\s*(break|continue)(?: (block\d+))?;$", re.M)
 _INV = re.compile(r"^\s*0x[0-9a-f]+: invoke-\S+ \{[^}]*\}, L[^;]+;->([^(]+)\(")
 
 
@@ -452,7 +463,7 @@ def test_the_loop_reads_as_the_bytecode_runs(dk, method):
 def _jumps(node, acc):
     if isinstance(node, list):
         if node and node[0] == "JumpStatement":
-            acc.append(node[1])
+            acc.append((node[1], node[2] or ""))
         for x in node:
             _jumps(x, acc)
     elif isinstance(node, dict):
@@ -467,6 +478,10 @@ def test_the_ast_writes_the_same_jumps(dk, method):
     d = "LL;->" + method
     ast = dk.decompile_method_ast(d)["ast"]
     assert _jumps(ast, []) == _JUMP.findall(dk.decompile_method(d))
+
+
+# methods whose shared tail is written more than once, each on its own path
+TWICE = {"loopInCase(I)V": {"b": 2}}
 
 
 def _deficit(kit, method):
@@ -487,7 +502,8 @@ def _deficit(kit, method):
 def test_every_call_is_written_once(dk, method):
     """The smali oracle: each invoked name appears as often as the bytecode
     calls it -- nothing dropped, and a shared latch is not written twice."""
-    assert _deficit(dk, "LL;->" + method) == {}
+    want = {n: (1, c) for n, c in TWICE.get(method, {}).items()}
+    assert _deficit(dk, "LL;->" + method) == want
 
 
 def _ast_calls(node, acc):
@@ -511,6 +527,7 @@ def test_the_ast_writes_every_call_once(dk, method):
         for ln in dk.render_method_smali(d).split("\n")
         if (m := _INV.match(ln)) and m.group(1) not in ("<init>", "<clinit>")
     )
+    want.update({n: c - 1 for n, c in TWICE.get(method, {}).items()})
     got = _ast_calls(dk.decompile_method_ast(d)["ast"], collections.Counter())
     assert {n: got[n] for n in want} == dict(want)
 
@@ -547,7 +564,7 @@ def test_a_switch_whose_join_is_already_written_needs_no_continue():
     assert "continue;" not in text, text
     assert "K.custom(v0_0);" in text and "K.c();" in text, text
     ast = kit.decompile_method_ast("LK;->addValues(Ljava/util/Map;)V")["ast"]
-    assert "continue" not in _jumps(ast, []), ast
+    assert "continue" not in [j for j, _ in _jumps(ast, [])], ast
 
 
 def _corpus(name):
@@ -573,8 +590,8 @@ def test_the_issue_repro_keeps_its_add_and_its_return():
 
 
 def test_a_failed_select_retries_instead_of_finishing():
-    """SelectBuilderImpl.trySelectOther: a failed CAS loops back; without
-    `continue` it fell through into doAfterSelect()."""
+    """SelectBuilderImpl.trySelectOther: a failed CAS loops back and never
+    reaches doAfterSelect(), which belongs to the arm where it succeeded."""
     kit = _corpus("multiple_locale_appname_test.apk")
     d = next(
         m
@@ -584,5 +601,11 @@ def test_a_failed_select_retries_instead_of_finishing():
         if "->trySelectOther(" in m
     )
     text = kit.decompile_method(d)
-    assert len(re.findall(r"^\s*continue;$", text, re.M)) == 2, text
-    assert _deficit(kit, d) == {}
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    before = [lines[i - 1] for i, ln in enumerate(lines) if "doAfterSelect" in ln]
+    # the tail is written twice: under the CAS that succeeded, and after the
+    # loop, past the operation's own result
+    assert len(before) == 2, text
+    assert before[0].startswith("if (") and "_state$FU, this" in before[0], text
+    assert before[1] == "}" and "return v5_12;" in lines, text
+    assert _deficit(kit, d) == {"doAfterSelect": (1, 2)}

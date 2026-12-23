@@ -208,8 +208,9 @@ AV LiteralString(std::string s) {
 AV StatementBlockNode() {
     return AV::Arr({AV::Str("BlockStatement"), AV::Null(), AV::Arr()});
 }
-AV SwitchStmt(AV cond, std::vector<AV> ksv_pairs) {
-    return AV::Arr({AV::Str("SwitchStatement"), AV::Null(), std::move(cond),
+AV SwitchStmt(AV cond, std::vector<AV> ksv_pairs, const std::string& label = {}) {
+    return AV::Arr({AV::Str("SwitchStatement"),
+                    label.empty() ? AV::Null() : AV::Str(label), std::move(cond),
                     AV::Arr(std::move(ksv_pairs))});
 }
 AV IfStmt(AV cond, std::vector<AV> scopes) {
@@ -221,13 +222,13 @@ AV TryStmt(AV tryb, std::vector<AV> pairs) {
                     AV::Arr(std::move(pairs))});
 }
 // The second slot is the statement's label (DAD always leaves it null);
-// dexllm#139 / dexllm#141 fill it for a loop a labeled jump names.
+// dexllm#139 / dexllm#141 fill it for a statement a labeled jump names.
 AV LoopStmt(bool isdo, AV cond, AV body, const std::string& label = {}) {
     return AV::Arr({AV::Str(isdo ? "DoStatement" : "WhileStatement"),
                     label.empty() ? AV::Null() : AV::Str(label),
                     std::move(cond), std::move(body)});
 }
-// `stmt` is a JumpScopes answer: "break", "continue", or either with a label.
+// `stmt` is a Region::text: "break", "continue", or either with a label.
 AV JumpStmt(const std::string& stmt) {
     const auto sp = stmt.find(' ');
     if (sp == std::string::npos)
@@ -375,10 +376,9 @@ void JSONWriter::add_off(AstValue v, uint32_t off) {
     ++ast_seq_;
 }
 
-// D-3 — offset of a condition/loop/switch header's representative ins, via the
-// shared CondBlock::repr_ins dispatch. UINT32_MAX when no offset-bearing ins.
-uint32_t JSONWriter::CondReprOff(CondBlock* node) {
-    const IRForm* ir = node ? node->repr_ins() : nullptr;
+// D-3 — offset of an `if` / loop header's test. UINT32_MAX when it has none.
+static uint32_t TestOff(const Region& r) {
+    const IRForm* ir = r.test ? r.test->ReprIns() : nullptr;
     return ir ? ir->source_byte_off : UINT32_MAX;
 }
 
@@ -426,8 +426,11 @@ AstValue JSONWriter::get_ast() {
     }
 
     AstValue body = AstValue::Null();
+    bool matches = true;
     if (graph_ && graph_->entry) {
-        body = scope([&] { visit_node(graph_->entry); });
+        const auto plan = PlanRegions(*graph_);
+        matches = plan->matches;
+        body = scope([&] { visit_region(*plan); });
     }
 
     AstValue out = AstValue::Obj();
@@ -457,438 +460,126 @@ AstValue JSONWriter::get_ast() {
         commentv.push_back(
             AstValue::Str("control enters at a non-instruction offset"));
     }
+    if (!matches) commentv.push_back(AstValue::Str("control flow differs from the bytecode"));
     out.set("comments", AstValue::Arr(std::move(commentv)));
     out.set("body", std::move(body));
     return out;
 }
 
-// DAD: dast.py:101 _visit_condition.
-AstValue JSONWriter::visit_condition(Condition& cond) {
-    if (cond.isnot && cond.cond1) cond.cond1->neg();
-    AstValue left = Parenthesis(get_cond_operand(cond.cond1.get()));
-    AstValue right = Parenthesis(get_cond_operand(cond.cond2.get()));
-    std::string op = cond.isand ? "&&" : "||";
-    return BinaryInfix(op, std::move(left), std::move(right));
+// DAD: dast.py:101 _visit_condition / dast.py:110 get_cond.
+AstValue JSONWriter::visit_test(const Test& t) {
+    if (!t.right) return t.leaf ? visit_expr(t.leaf.get()) : AstValue::Null();
+    AstValue left = Parenthesis(visit_test(*t.left));
+    AstValue right = Parenthesis(visit_test(*t.right));
+    return BinaryInfix(t.isand ? "&&" : "||", std::move(left), std::move(right));
 }
 
-// DAD: dast.py:110 get_cond(node).
-AstValue JSONWriter::get_cond_block(CondBlock* node) {
-    if (auto* sc = dynamic_cast<ShortCircuitBlock*>(node)) {
-        return visit_condition(*sc->cond);
-    }
-    if (auto* lp = dynamic_cast<LoopBlock*>(node)) {
-        if (lp->cond) return visit_condition(*lp->cond);
-        if (lp->cond_block) return get_cond_block(lp->cond_block);
-        return AstValue::Null();
-    }
-    // plain CondBlock: assert len(ins) == 1; visit_expr(ins[-1]).
-    if (node && !node->get_ins().empty())
-        return visit_expr(node->get_ins().back().get());
-    return AstValue::Null();
-}
-
-// In our port a Condition's operands are wrapped (CondBlockOperand /
-// ConditionOperand) instead of being raw nodes like in DAD. Dispatch to the
-// underlying node/condition so get_cond behaves like DAD's get_cond(cond.condN).
-AstValue JSONWriter::get_cond_operand(Condition::Operand* op) {
-    if (auto* cbo = dynamic_cast<CondBlockOperand*>(op)) {
-        return get_cond_block(cbo->block());
-    }
-    if (auto* co = dynamic_cast<ConditionOperand*>(op)) {
-        if (co->cond()) return visit_condition(*co->cond());
-    }
-    return AstValue::Null();
-}
-
-// DAD: dast.py:120 visit_node.
-void JSONWriter::visit_node(NodeBase* node) {
-    if (!node) return;
-    // Stack-overflow guard: this AST emit walk recurses like the text Writer's
-    // VisitNode (see the note there). Cap the depth and throw so ProcessAst's
-    // catch turns a pathologically deep CFG into an empty/failed AST, not a SIGSEGV.
-    struct DepthGuard {
-        int& d;
-        explicit DepthGuard(int& x) : d(x) { ++d; }
-        ~DepthGuard() { --d; }
-    } depth_guard(depth_);
-    if (depth_ > 2000) {
-        throw std::runtime_error("decompile: AST emit recursion too deep");
-    }
-    if (node == if_follow_.back() || node == switch_follow_.back() ||
-        node == loop_follow_.back() || node == latch_node_.back() ||
-        node == try_follow_.back())
-        return;
-    // Beyond-DAD (dexllm#138): see Writer::VisitNode.
-    if (IsContinue(node)) {
-        need_break_ = false;
-        add(JumpStmt(jumps_.Continue(node)));
-        return;
-    }
-    auto* nn = dynamic_cast<Node*>(node);
-    bool is_return = nn && nn->type.is_return();
-    if (!is_return && visited_nodes_.count(node)) return;
-    visited_nodes_.insert(node);
-
-    if (auto* bb = dynamic_cast<BasicBlock*>(node)) {
-        for (const auto& var : bb->var_to_declare) {
-            auto* v = dynamic_cast<Variable*>(var.get());
-            if (v && !v->declared) add(visit_decl(v));
-            if (v) v->declared = true;
-        }
-    }
-
-    // node.visit(self) — dispatch by concrete block type (LoopBlock before
-    // CondBlock since LoopBlock IS-A CondBlock).
-    if (auto* x = dynamic_cast<StatementBlock*>(node)) { visit_statement_node(x); return; }
-    if (auto* x = dynamic_cast<ReturnBlock*>(node))    { visit_return_node(x); return; }
-    if (auto* x = dynamic_cast<ThrowBlock*>(node))     { visit_throw_node(x); return; }
-    if (auto* x = dynamic_cast<LoopBlock*>(node))      { visit_loop_node(x); return; }
-    if (auto* x = dynamic_cast<CondBlock*>(node))      { visit_cond_node(x); return; }
-    if (auto* x = dynamic_cast<SwitchBlock*>(node))    { visit_switch_node(x); return; }
-    if (auto* x = dynamic_cast<TryBlock*>(node))       { visit_try_node(x); return; }
-}
-
-// DAD: dast.py:138 visit_loop_node.
-void JSONWriter::visit_loop_node(LoopBlock* loop) {
-    bool isDo = false;
-    AstValue cond_expr = AstValue::Null();
-    NodeBase* follow = nullptr;
-    auto fit = loop->follow.find("loop");
-    if (fit != loop->follow.end()) follow = fit->second;
-
-    if (loop->looptype.is_pretest()) {
-        if (loop->true_branch == follow) {
-            loop->neg();
-            std::swap(loop->true_branch, loop->false_branch);
-        }
-        isDo = false;
-        cond_expr = get_cond_block(loop);
-    } else if (loop->looptype.is_posttest()) {
-        isDo = true;
-        NegateLatchToBackEdge(loop);  // dexllm#140: see Writer::EmitLoop.
-        latch_node_.push_back(loop->latch);
-    } else if (loop->looptype.is_endless()) {
-        isDo = false;
-        cond_expr = LiteralBool(true);
-    }
-
-    const bool entry_ltail = loop_tail_;
-    loop_head_.push_back(loop->looptype.is_posttest() ? nullptr : loop);
-    loop_tail_ = true;
-    std::string label;
-    AstValue body = scope([&] {
-        loop_follow_.push_back(follow);
-        jumps_.PushLoop(follow, loop->looptype.is_posttest() ? nullptr : loop);
-        if (loop->looptype.is_pretest()) {
-            visit_node(loop->true_branch);
-        } else {
-            // DAD: visit_node(loop.cond) — wrapped header (any block type).
-            if (loop->cond_node) visit_node(loop->cond_node);
-        }
-        // The Writer visits an endless loop's latch inside the frame too.
-        if (!loop->looptype.is_endless()) label = jumps_.Pop();
-        loop_follow_.pop_back();
-
-        if (loop->looptype.is_pretest()) {
-            // nothing
-        } else if (loop->looptype.is_posttest()) {
-            latch_node_.pop_back();
-            if (auto* lc = dynamic_cast<CondBlock*>(loop->latch))
-                cond_expr = get_cond_block(lc);
-            // dexllm#138: see Writer::EmitLoop.
-            if (loop->latch) written_latches_.insert(loop->latch);
-        } else if (!written_latches_.count(loop->latch)) {
-            visit_node(loop->latch);
-        }
-        if (loop->looptype.is_endless()) label = jumps_.Pop();
-    });
-    loop_head_.pop_back();
-    loop_tail_ = entry_ltail;
-    // dexllm#138: see Writer::EmitLoop.
-    need_break_ = !(loop->looptype.is_endless() && follow == nullptr);
-
-    // D-3 — pretest header ↔ loop cond offset; posttest ↔ latch offset;
-    // endless (while(true)) has no source op.
-    uint32_t loop_off = UINT32_MAX;
-    if (loop->looptype.is_pretest()) {
-        loop_off = CondReprOff(loop);
-    } else if (loop->looptype.is_posttest()) {
-        if (auto* lc = dynamic_cast<CondBlock*>(loop->latch))
-            loop_off = CondReprOff(lc);
-    }
-    add_off(LoopStmt(isDo, std::move(cond_expr), std::move(body), label), loop_off);
-    if (follow) visit_node(follow);
-}
-
-// DAD: dast.py:178 visit_cond_node.
-void JSONWriter::visit_cond_node(CondBlock* cond) {
-    std::vector<AstValue> scopes;
-    NodeBase* follow = nullptr;
-    auto fit = cond->follow.find("if");
-    if (fit != cond->follow.end()) follow = fit->second;
-
-    if (cond->false_branch == cond->true_branch) {
-        add_off(ExpressionStmt(get_cond_block(cond)), CondReprOff(cond));  // D-3
-        visit_node(cond->true_branch);
-        return;
-    }
-
-    if (cond->false_branch == loop_follow_.back()) {
-        cond->neg();
-        std::swap(cond->true_branch, cond->false_branch);
-    }
-
-    NodeBase* lf = loop_follow_.back();
-    if (lf != nullptr && (lf == cond->true_branch || lf == cond->false_branch)) {
-        AstValue cond_expr = get_cond_block(cond);
-        scopes.push_back(scope([&] { add(JumpStmt(jumps_.Break(lf))); }));
-        scopes.push_back(scope([&] { visit_node(cond->false_branch); }));
-        add_off(IfStmt(std::move(cond_expr), std::move(scopes)),
-                CondReprOff(cond));  // D-3
-    } else if (follow != nullptr) {
-        const bool entry_ltail = loop_tail_;
-        const bool arm_ltail = entry_ltail && FollowEndsBody(follow);
-        bool true_is_follow_or_next =
-            cond->true_branch == follow || cond->true_branch == next_case_;
-        bool backward = cond->true_branch && cond->num > cond->true_branch->num;
-        // dexllm#138: see Writer::EmitIf.
-        if (backward && cond->false_branch == follow &&
-            visited_nodes_.count(cond->true_branch) &&
-            ((!arm_ltail && cond->true_branch == loop_head_.back()) ||
-             jumps_.IsOuterHead(cond->true_branch)))
-            backward = false;
-        if (true_is_follow_or_next || backward) {
-            cond->neg();
-            std::swap(cond->true_branch, cond->false_branch);
-        }
-        if_follow_.push_back(follow);
-        loop_tail_ = arm_ltail;
-        AstValue cond_expr = AstValue::Null();
-        // dexllm#138: see Writer::EmitIf -- the if completes normally when
-        // either arm does.
-        need_break_ = true;
-        if (cond->true_branch) {
-            cond_expr = get_cond_block(cond);
-            scopes.push_back(scope([&] { visit_node(cond->true_branch); }));
-        }
-        bool reach = need_break_;
-        need_break_ = true;
-        bool is_else = !(follow == cond->true_branch || follow == cond->false_branch);
-        if (is_else && (!visited_nodes_.count(cond->false_branch) ||
-                        IsContinue(cond->false_branch))) {
-            scopes.push_back(scope([&] { visit_node(cond->false_branch); }));
-        }
-        need_break_ = reach || need_break_;
-        loop_tail_ = entry_ltail;
-        if_follow_.pop_back();
-        add_off(IfStmt(std::move(cond_expr), std::move(scopes)),
-                CondReprOff(cond));  // D-3
-        visit_node(follow);
-    } else {
-        AstValue cond_expr = get_cond_block(cond);
-        // dexllm#138: see Writer::EmitIf
-        const bool t_falls = FallsToNextCase(cond->true_branch);
-        const bool f_falls = FallsToNextCase(cond->false_branch);
-        const bool split = t_falls != f_falls;
-        need_break_ = true;
-        scopes.push_back(scope([&] {
-            visit_node(cond->true_branch);
-            if (split && !t_falls && need_break_) {
-                add(JumpStmt("break"));
-                need_break_ = false;
+// Renders the statement tree PlanRegions decided on (region.h) -- the tree the
+// text Writer renders, so the two agree about control flow.
+// DAD: dast.py:120-330, the emitting half of each visit_*_node.
+void JSONWriter::visit_region(const Region& r) {
+    auto block = [&](const Region& k) {
+        return scope([&] { visit_region(k); });
+    };
+    switch (r.kind) {
+        case Region::Kind::Seq:
+            for (const auto& k : r.kids) visit_region(*k);
+            return;
+        case Region::Kind::Decl:
+            if (!r.var->declared) add(visit_decl(r.var));
+            r.var->declared = true;
+            return;
+        case Region::Kind::Stmts:
+            for (const auto& ins : r.ins) visit_ins(ins);
+            return;
+        case Region::Kind::Jump:
+            add(JumpStmt(r.text));
+            return;
+        case Region::Kind::If: {
+            AstValue cond_expr = visit_test(*r.test);
+            if (r.same_target) {
+                add_off(ExpressionStmt(std::move(cond_expr)), TestOff(r));  // D-3
+                visit_region(*r.kids[0]);
+                return;
             }
-        }));
-        bool reach = need_break_;
-        need_break_ = true;
-        scopes.push_back(scope([&] {
-            visit_node(cond->false_branch);
-            if (split && !f_falls && need_break_) {
-                add(JumpStmt("break"));
-                need_break_ = false;
+            std::vector<AstValue> scopes;
+            for (const auto& k : r.kids) scopes.push_back(block(*k));
+            add_off(IfStmt(std::move(cond_expr), std::move(scopes)),
+                    TestOff(r));  // D-3
+            return;
+        }
+        case Region::Kind::Loop: {
+            // D-3 — pretest header ↔ loop cond offset; posttest ↔ latch offset;
+            // endless (while(true)) has no source op.
+            const bool isDo = r.loop == Region::LoopKind::Posttest;
+            AstValue cond_expr = AstValue::Null();
+            if (r.loop == Region::LoopKind::Endless) cond_expr = LiteralBool(true);
+            else if (!isDo) cond_expr = visit_test(*r.test);
+            AstValue body = block(*r.kids[0]);
+            if (isDo) cond_expr = visit_test(*r.test);
+            add_off(LoopStmt(isDo, std::move(cond_expr), std::move(body), r.label),
+                    TestOff(r));
+            return;
+        }
+        case Region::Kind::Block: {
+            // A BlockStatement's second slot is its label too.
+            add(AstValue::Arr({AstValue::Str("BlockStatement"), AstValue::Str(r.label),
+                               block(*r.kids[0]).as_arr().back()}));
+            return;
+        }
+        case Region::Kind::Switch: {
+            AstValue cond_expr = AstValue::Null();
+            if (!r.ins.empty()) cond_expr = visit_expr(r.ins.back().get());
+            std::vector<AstValue> ksv_pairs;
+            for (size_t i = 0; i < r.cases.size(); ++i) {
+                std::vector<AstValue> cur_ks;
+                for (int64_t k : r.cases[i].keys) cur_ks.push_back(AstValue::Int(k));
+                if (r.cases[i].is_default) cur_ks.push_back(AstValue::Null());
+                ksv_pairs.push_back(AstValue::Arr(
+                    {AstValue::Arr(std::move(cur_ks)), block(*r.kids[i])}));
             }
-        }));
-        need_break_ = reach || need_break_;
-        add_off(IfStmt(std::move(cond_expr), std::move(scopes)),
-                CondReprOff(cond));  // D-3
-    }
-}
-
-// dexllm#138: see Writer::FallsToNextCase.
-bool JSONWriter::FallsToNextCase(NodeBase* n) const {
-    if (!next_case_ || loop_follow_.size() != case_loop_depth_) return false;
-    for (int i = 0; n && i < 64; ++i) {
-        if (n == next_case_) return true;
-        if (!dynamic_cast<StatementBlock*>(n) || visited_nodes_.count(n)) return false;
-        auto s = graph_->sucs(n);
-        if (s.size() != 1) return false;
-        n = s[0];
-    }
-    return false;
-}
-
-// DAD: dast.py:238 visit_switch_node.
-void JSONWriter::visit_switch_node(SwitchBlock* sw) {
-    auto lins = sw->get_ins();
-    for (size_t i = 0; i + 1 < lins.size(); ++i) visit_ins(lins[i]);
-    AstValue cond_expr = AstValue::Null();
-    if (!lins.empty()) cond_expr = visit_expr(lins.back().get());
-    std::vector<AstValue> ksv_pairs;
-
-    NodeBase* follow = nullptr;
-    auto sit = sw->follow.find("switch");
-    if (sit != sw->follow.end()) follow = sit->second;
-    switch_follow_.push_back(follow);
-    const bool entry_ltail = loop_tail_;
-    loop_tail_ = entry_ltail && FollowEndsBody(follow);
-    const size_t entry_case_depth = case_loop_depth_;
-    NodeBase* default_node = sw->default_case;
-    const auto& cases = sw->cases;
-    jumps_.PushSwitch();  // dexllm#139: see Writer::EmitSwitch
-    for (size_t i = 0; i < cases.size(); ++i) {
-        NodeBase* node = cases[i];
-        if (visited_nodes_.count(node)) continue;
-
-        std::vector<AstValue> cur_ks;
-        auto kit = sw->node_to_case.find(node);
-        if (kit != sw->node_to_case.end())
-            for (int64_t k : kit->second) cur_ks.push_back(AstValue::Int(k));
-
-        next_case_ = (i + 1 < cases.size()) ? cases[i + 1] : nullptr;
-
-        if (node == default_node) {
-            cur_ks.push_back(AstValue::Null());
-            default_node = nullptr;
+            add_off(SwitchStmt(std::move(cond_expr), std::move(ksv_pairs), r.label),
+                    r.ins.empty() ? UINT32_MAX
+                                  : r.ins.back()->source_byte_off);  // D-3
+            return;
         }
-
-        AstValue body = scope([&] {
-            need_break_ = true;  // dexllm#138: a case starts reachable
-            case_loop_depth_ = loop_follow_.size();
-            visit_node(node);
-            if (need_break_) add(JumpStmt("break"));
-            else need_break_ = true;
-        });
-        ksv_pairs.push_back(AstValue::Arr({AstValue::Arr(std::move(cur_ks)),
-                                           std::move(body)}));
-    }
-
-    if (default_node != nullptr && default_node != follow) {
-        AstValue body = scope([&] { visit_node(default_node); });
-        ksv_pairs.push_back(AstValue::Arr({AstValue::Arr({AstValue::Null()}),
-                                           std::move(body)}));
-    }
-    jumps_.Pop();
-
-    add_off(SwitchStmt(std::move(cond_expr), std::move(ksv_pairs)),
-            lins.empty() ? UINT32_MAX : lins.back()->source_byte_off);  // D-3
-    switch_follow_.pop_back();
-    case_loop_depth_ = entry_case_depth;
-    loop_tail_ = entry_ltail;
-    visit_node(follow);
-}
-
-// DAD: dast.py:282 visit_statement_node.
-void JSONWriter::visit_statement_node(StatementBlock* stmt) {
-    auto sucs = graph_->sucs(stmt);
-    for (const auto& ins : stmt->get_ins()) visit_ins(ins);
-    if (sucs.size() == 1) {
-        if (sucs[0] == loop_follow_.back()) {
-            need_break_ = false;  // dexllm#139: see Writer::EmitStatement
-            add(JumpStmt(jumps_.Break(sucs[0])));
-        }
-        else if (sucs[0] == next_case_) need_break_ = false;
-        else visit_node(sucs[0]);
-    }
-}
-
-// DAD: dast.py:294 visit_try_node.
-const ScopeIndex* JSONWriter::ScopeIndexFor() {
-    if (!scope_index_) scope_index_ = BuildScopeIndex(*graph_);
-    return scope_index_.get();
-}
-
-void JSONWriter::visit_try_node(TryBlock* tb) {
-    // Beyond-DAD (dexllm#122): the same declarations the Writer hoists.
-    if (graph_) {
-        std::vector<NodeBase*> bodies{tb->try_start};
-        for (NodeBase* c : tb->catch_nodes)
-            if (auto* cb = dynamic_cast<CatchBlock*>(c)) bodies.push_back(cb->catch_start);
-        auto stop = [&](NodeBase* n) {
-            if (visited_nodes_.count(n) || n == tb->try_follow || n == next_case_) return true;
-            for (auto* st : {&loop_follow_, &if_follow_, &switch_follow_, &try_follow_, &latch_node_})
-                for (NodeBase* f : *st) if (f && f == n) return true;
-            return false;
-        };
-        for (Variable* v : ScopeEscapingDefs(*graph_, *ScopeIndexFor(), bodies, stop)) {
-            add(visit_decl(v));
-            v->declared = true;
-        }
-    }
-    const bool entry_ltail = loop_tail_;
-    loop_tail_ = entry_ltail && FollowEndsBody(tb->try_follow);
-    need_break_ = true;  // dexllm#138: see Writer::EmitTry
-    AstValue tryb = scope([&] {
-        try_follow_.push_back(tb->try_follow);
-        visit_node(tb->try_start);
-    });
-    bool reach = need_break_;
-    // DAD does NOT pop try_follow until the end (see dast.py:321). Mirror by
-    // popping after the catch loop below.
-
-    std::vector<AstValue> pairs;
-    for (NodeBase* catch_n : tb->catch_nodes) {
-        auto* cb = dynamic_cast<CatchBlock*>(catch_n);
-        if (!cb) continue;
-        AstValue catch_decl;
-        if (cb->exception_ins) {
-            auto* var = dynamic_cast<Variable*>(
-                MapGet(cb->exception_ins.get(),
-                       cb->exception_ins->ref_id()));
-            std::string ctype;
-            std::string name = "_";
-            if (var) {
-                var->declared = true;
-                ctype = var->get_type();
-                name = VarLocalName(var->name);
+        case Region::Kind::Try: {
+            AstValue tryb = block(*r.kids[0]);
+            std::vector<AstValue> pairs;
+            for (size_t i = 0; i < r.catches.size(); ++i) {
+                AstValue catch_decl = visit_catch(r.catches[i]);
+                pairs.push_back(AstValue::Arr(
+                    {std::move(catch_decl), block(*r.kids[i + 1])}));
             }
-            // dexllm#130: the clause names the handler's class (the Writer's
-            // visit_move_exception applies the same rule), never the
-            // variable's last-write type, which may be a primitive or a
-            // non-Throwable reference.
-            auto is_ref_catch = [](const std::string& t) {
-                return t.size() >= 2 && t.front() == 'L' && t.back() == ';';
-            };
-            const std::string ht = cb->exception_ins->get_type();
-            if (is_ref_catch(ht)) ctype = ht;
-            else if (!is_ref_catch(ctype)) ctype = "Ljava/lang/Throwable;";
-            catch_decl = VarDecl(CatchTypeNode(cb, ctype), Local(name));
-        } else {
-            catch_decl = VarDecl(CatchTypeNode(cb, UnboundCatchType(*cb)),
-                                 Local("_"));
+            add(TryStmt(std::move(tryb), std::move(pairs)));
+            return;
         }
-        need_break_ = true;
-        AstValue body = scope([&] { visit_node(cb->catch_start); });
-        reach = reach || need_break_;
-        pairs.push_back(AstValue::Arr({std::move(catch_decl), std::move(body)}));
     }
-
-    add(TryStmt(std::move(tryb), std::move(pairs)));
-    need_break_ = reach;
-    loop_tail_ = entry_ltail;
-    NodeBase* tf = try_follow_.back();
-    try_follow_.pop_back();
-    visit_node(tf);
 }
 
-// DAD: dast.py:323 visit_return_node.
-void JSONWriter::visit_return_node(ReturnBlock* ret) {
-    need_break_ = false;
-    for (const auto& ins : ret->get_ins()) visit_ins(ins);
-}
-
-// DAD: dast.py:328 visit_throw_node.
-void JSONWriter::visit_throw_node(ThrowBlock* thr) {
-    need_break_ = false;  // dexllm#138: see Writer::EmitThrow
-    for (const auto& ins : thr->get_ins()) visit_ins(ins);
+// The catch clause's parameter.
+AstValue JSONWriter::visit_catch(const CatchBlock* cb) {
+    if (!cb->exception_ins)
+        return VarDecl(CatchTypeNode(cb, UnboundCatchType(*cb)), Local("_"));
+    auto* var = dynamic_cast<Variable*>(
+        MapGet(cb->exception_ins.get(), cb->exception_ins->ref_id()));
+    std::string ctype;
+    std::string name = "_";
+    if (var) {
+        var->declared = true;
+        ctype = var->get_type();
+        name = VarLocalName(var->name);
+    }
+    // dexllm#130: the clause names the handler's class (the Writer's
+    // visit_move_exception applies the same rule), never the variable's
+    // last-write type, which may be a primitive or a non-Throwable reference.
+    auto is_ref_catch = [](const std::string& t) {
+        return t.size() >= 2 && t.front() == 'L' && t.back() == ';';
+    };
+    const std::string ht = cb->exception_ins->get_type();
+    if (is_ref_catch(ht)) ctype = ht;
+    else if (!is_ref_catch(ctype)) ctype = "Ljava/lang/Throwable;";
+    return VarDecl(CatchTypeNode(cb, ctype), Local(name));
 }
 
 // DAD: dast.py:59 visit_ins.

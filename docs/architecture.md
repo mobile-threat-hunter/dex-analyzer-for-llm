@@ -26,7 +26,7 @@ flowchart TB
 
     subgraph core["Domain core: native/dad_cpp - 1:1 androguard DAD port"]
         snapshot["MethodSnapshot, immutable DTO"]
-        pipeline["graph, dataflow, control_flow"]
+        pipeline["graph, dataflow, control_flow, region"]
         emit["writer / dast"]
         snapshot --> pipeline --> emit
     end
@@ -62,7 +62,8 @@ The same structure in detail (text fallback):
    │  DOMAIN CORE  —  native/dad_cpp/                                        │
    │                                                                        │
    │    MethodSnapshot (DTO)  →  graph → dataflow → control_flow            │
-   │                          →  writer / dast  →  Java text | AST          │
+   │                          →  region  →  writer / dast                   │
+   │                          →  Java text | AST                            │
    │                                                                        │
    │  Depends only on: the C++ stdlib, its own headers, the slicer dex      │
    │  value types (slicer/dex_*.h), and the IDexCodeSource port.            │
@@ -89,7 +90,7 @@ The same structure in detail (text fallback):
 |---|---|---|
 | **Port** (driven) | `IDexCodeSource` — the only interface the domain uses to read method code, strings, types, and to locate methods. Mostly pure abstract — five methods carry a DEFAULT (`IsAssignable`, `GetFieldInfo`, `GetProto` since dexllm#60, `GetCallSite` since dexllm#67, and `IsStableFinalField` since dexllm#125) so that a source which cannot answer them, `MockCodeSource` included, needs no change and the 29 parity suites stay untouched. | [native/dad_cpp/include/dex_code_source.h](../native/dad_cpp/include/dex_code_source.h) |
 | **Adapters** | `DexItemCodeSource` (production, wraps `dexkit::DexKit`) and `MockCodeSource` (tests). Both implement the port. | [core_ext/include/dexitem_code_source.h](../native/core_ext/include/dexitem_code_source.h), [dad_cpp/include/mock_code_source.h](../native/dad_cpp/include/mock_code_source.h) |
-| **Domain core** | The DAD-aligned decompiler pipeline: graph / dataflow / control_flow / writer / dast. Consumes a `MethodSnapshot` DTO, emits Java text or the nested AST. | [native/dad_cpp/](../native/dad_cpp/) |
+| **Domain core** | The DAD-aligned decompiler pipeline: graph / dataflow / control_flow / region / writer / dast. `region` (beyond-DAD) lays the body out as one statement tree both emitters render; `flow` records the control flow before structuring and checks that tree against it, and `restructure` builds another when DAD's does not say what the bytecode does. Consumes a `MethodSnapshot` DTO, emits Java text or the nested AST. | [native/dad_cpp/](../native/dad_cpp/) |
 | **DTO** | `MethodSnapshot` — immutable, pointer-stable per-method snapshot (meta + decoded instructions + CFG blocks). The data the port hands across the boundary. | [native/dad_cpp/include/method_snapshot.h](../native/dad_cpp/include/method_snapshot.h) |
 
 The payoff is concrete, not theoretical: because the domain only knows the port,

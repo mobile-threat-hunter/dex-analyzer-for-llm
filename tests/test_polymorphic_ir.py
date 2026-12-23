@@ -31,6 +31,7 @@ from conftest import REPO_ROOT
 
 _POLY = REPO_ROOT / "tests" / "data" / "invoke-polymorphic.dex"
 _HANDLES = REPO_ROOT / "tests" / "data" / "method_handles.dex"
+_RESULT = REPO_ROOT / "tests" / "data" / "polymorphic-result.dex"
 
 
 def _dk(path):
@@ -125,40 +126,16 @@ def test_a_void_call_site_emits_a_statement_not_an_assignment() -> None:
 
 
 def test_the_result_type_comes_from_the_call_site() -> None:
-    """The ret-type half, which nothing else in this file constrains.
-
-    A review found it completely unguarded: forcing every polymorphic result to
-    `int` turns this very line into the uncompilable `int v0 = ...invokeExact(...)`
-    and the whole file still passed. `Jazzer.consume`'s call site returns
-    `Ljava/lang/Object;` and its result is LIVE, so the declared type is observable
-    here.
-
-    KNOWN GAP, stated rather than implied: on these fixtures the only live
-    non-void call-site return happens to BE `Object`, which is also what the
-    declaration says — so a mutant that takes the return type from the declaration
-    is currently EQUIVALENT and cannot be killed from the committed corpus. Closing
-    it needs a fixture with a live, non-`Object`, non-void polymorphic result.
-    """
-    dexllm, dk = _dk(_HANDLES)
-    decls = []
-    for src in _decompile_all(dexllm, dk).values():
-        body = [ln.strip() for ln in src.split("\n")]
-        for ln in body:
-            if "CONSUME.invokeExact(" not in ln:
-                continue
-            var = ln.split(" = ", 1)[0].split()[-1]
-            # declared inline, or -- since dexllm#122 -- before the enclosing
-            # `try` when a catch reads the result too
-            decls += [d for d in body if d == ln and " " in ln.split(" = ")[0]]
-            decls += [
-                d
-                for d in body
-                if d.endswith(f" {var};")
-                and d.count(" ") == 1
-                and not d.startswith("return ")
-            ]
-    assert decls, "the fixture no longer carries a live polymorphic result"
-    assert all(d.startswith("Object ") for d in decls), decls
+    """The ret-type half: the call site returns `int`, the declaration `Object`,
+    and two uses keep the result in a local, so its declaration tells the two
+    apart (`tests/data/polymorphic-result.smali`)."""
+    _, dk = _dk(_RESULT)
+    d = "LP;->twice(Ljava/lang/invoke/MethodHandle;I)I"
+    lines = [ln.strip() for ln in dk.decompile_method(d).split("\n")]
+    assert "int v0 = p2.invokeExact(p3);" in lines, lines
+    local = dk.decompile_method_ast(d)["ast"]["body"][2][0]
+    assert local[0] == "LocalDeclarationStatement", local
+    assert local[2][0] == ["TypeName", [".int", 0]], local
 
 
 def test_the_ast_and_the_text_agree_on_the_argument_count() -> None:

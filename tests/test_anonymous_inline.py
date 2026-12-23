@@ -181,7 +181,7 @@ SMALI_CASES = {
     "public static Object z(String p1)": "    return new sm.Two$24(p1);",  # base declares `p1`
     "public static Runnable zz()": "    return new sm.Two$25();",  # run() does not decompile
     # the captured parameter is written again on the loop's back edge
-    "public static Runnable w(String p1)": "        Runnable v0_1 = new sm.Two$21(p1);",
+    "public static Runnable w(String p1)": "        v0_1 = new sm.Two$21(p1);",
     "public static Runnable u()": "    return new sm.Two$20(v0);",  # catch variable shadows
     "public static Runnable u2()": "    return new sm.Two$26(v0);",  # a body local shadows
     # the site still needs the class's own name: once inlined it has none

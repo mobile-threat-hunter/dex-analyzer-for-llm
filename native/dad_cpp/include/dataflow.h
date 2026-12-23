@@ -84,6 +84,19 @@ public:
                        std::unordered_map<std::string, std::set<int>>> defs;
     // def_to_loc[reg_id] = set of all locations that define reg across graph.
     std::unordered_map<std::string, std::set<int>> def_to_loc;
+
+private:
+    // Beyond-DAD (dexllm#99): what a handler of a block can see. DAD gives it
+    // the block's out-set, but an exception leaves from an instruction: a
+    // value the block overwrites after a call is seen, one it computes after
+    // its last call is not, and neither is that call's own result.
+    struct Raised {
+        bool any = false;               // some instruction can throw
+        std::set<int> defs;             // the block's own that are live at one
+        std::set<std::string> written;  // registers written before the first
+    };
+    std::unordered_map<NodeBase*, Raised> raised_;
+    std::set<int> SeenByHandlers(NodeBase* node);
 };
 
 // DAD: dataflow.py:80 update_chain.
@@ -100,6 +113,8 @@ void DeadCodeElimination(Graph& graph, ChainMap& du, ChainMap& ud);
 // value being moved is a STATIC FIELD READ" — only something that can write a
 // static field (a call, an sput) is in its way, not every side effect.
 inline const std::string kStaticReadReg = "\x01static-read";
+// Beyond-DAD: likewise, for the variables LoopInfo::handlers read.
+inline const std::string kHandlerReadReg = "\x01handler-read";
 bool ClearPathNode(Graph& graph, const std::string& reg, int loc1, int loc2,
                    bool side_effects_block = true);
 // Beyond-DAD (dexllm#123): the blocks that lie on a CFG cycle (an SCC of more
@@ -125,6 +140,9 @@ struct LoopInfo {
     // it would move past: the read ran after the call in the bytecode.
     const StableFieldFn* stable_field = nullptr;
     bool reads_block = false;
+    // Beyond-DAD: the handlers a definition that may throw is seen by, for
+    // kHandlerReadReg.
+    std::vector<NodeBase*> handlers;
 };
 // `loops` (optional, dexllm#123): when the use's block is on a cycle that
 // returns to it without passing the definition's block, the use runs again

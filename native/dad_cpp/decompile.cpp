@@ -10,6 +10,7 @@
 #include "control_flow.h"
 #include "dast.h"
 #include "dataflow.h"
+#include "flow.h"
 #include "graph.h"
 #include "instruction.h"
 #include "instruction_dispatch.h"
@@ -192,6 +193,7 @@ bool DvMethod::BuildProcessedGraph() {
     SplitIfNodes(*graph_);
     Simplify(*graph_);
     graph_->compute_rpo();
+    graph_->flow = CaptureFlow(*graph_, m.name == "<clinit>");
     auto idoms = graph_->immediate_dominators();
     IdentifyStructures(*graph_, idoms);
 

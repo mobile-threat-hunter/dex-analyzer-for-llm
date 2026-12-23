@@ -35,19 +35,21 @@ CLAUSES = {
     # a catch-all shares the handler: it catches everything
     "withCatchAll()V": ["catch (Throwable v0)"],
     "single()V": ["catch (java.io.IOException v0)"],
-    # two try ranges list the same two types for one handler: each once
-    "twoRanges()V": ["catch (java.io.IOException | IllegalStateException v0)"],
+    # two try ranges list the same two types for one handler: a clause for
+    # each (what runs between them is in neither), and each type once
+    "twoRanges()V": [
+        "catch (java.io.IOException | IllegalStateException v0_e)",
+        "catch (java.io.IOException | IllegalStateException v0_e1)",
+    ],
     "splitIf()V": ["catch (java.io.IOException | IllegalStateException v0)"],
     "gotoHandler()V": ["catch (java.io.IOException | IllegalStateException _)"],
     # a bare-goto handler into another handler's block: that block catches both
     "gotoIntoHandler()V": [
         "catch (ClassNotFoundException | java.io.IOException | IllegalStateException _)"
     ],
-    # a null merged with the variable is a def outside the clause: the
-    # parameter would be assigned, so the clause names the join
-    "nullThenShared()V": [
-        "catch (Throwable v0 /* java.io.IOException | IllegalStateException */)"
-    ],
+    # a null merged with the variable is declared outside the clause: the
+    # clause binds one of its own and hands it over
+    "nullThenShared()V": ["catch (java.io.IOException | IllegalStateException v0_e)"],
     "reassigned()V": [
         "catch (Throwable v0 /* java.io.IOException | IllegalStateException */)"
     ],

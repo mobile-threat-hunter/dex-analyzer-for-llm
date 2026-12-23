@@ -151,8 +151,9 @@ EXPECTED = {
     "callIntoLoopArith()V": [
         "int v2 = D.num();",
         "int v0 = 0;",
+        "int v3;",
         "do {",
-        "int v3 = (v2 + v0);",
+        "v3 = (v2 + v0);",
         "v0++;",
         "} while(v0 < 3);",
         "D.useI(v3);",

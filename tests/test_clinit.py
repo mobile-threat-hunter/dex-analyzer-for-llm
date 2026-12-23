@@ -96,7 +96,8 @@ def test_nested_return_preserved_for_semantics():
     generic = None
     for _cls, m, src in _iter_clinit_sources():
         if "PlatformImplementationsKt" in m:
-            assert "return;" in src, (
+            # `break blockN` to the end of the initializer says the same thing
+            assert "return;" in src or "break block" in src, (
                 "nested return wrongly suppressed — fall-through would change "
                 f"semantics:\n{src}"
             )

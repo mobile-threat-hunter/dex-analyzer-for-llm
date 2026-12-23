@@ -64,7 +64,7 @@ flowchart TB
 
     subgraph core["Domain core: native/dad_cpp - 1:1 androguard DAD port"]
         snapshot["MethodSnapshot, immutable DTO"]
-        pipeline["graph, dataflow, control_flow"]
+        pipeline["graph, dataflow, control_flow, region"]
         emit["writer / dast"]
         snapshot --> pipeline --> emit
     end
@@ -282,7 +282,7 @@ androguard's multi-second whole-program analysis.
 ├── src/dexllm/             Python package: DexKit, tools, mcp_server, server, capability, …
 ├── native/                 C++ sources
 │   ├── core_ext/             extension over upstream DexKit (search / ref enumeration)
-│   ├── dad_cpp/              DAD-aligned Java decompiler (graph/dataflow/control_flow/writer/dast)
+│   ├── dad_cpp/              DAD-aligned Java decompiler (graph/dataflow/control_flow/region/writer/dast)
 │   └── binding/              pybind11 module (C++ ↔ Python boundary)
 ├── tests/                  C++ parity suites (tests/parity, ctest) + Python pytest suite
 ├── examples/               runnable usage examples

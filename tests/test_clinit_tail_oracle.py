@@ -9,8 +9,9 @@ asserts the Writer never dropped a return the oracle marks non-tail.
 
 Oracle rule (sound): a return-void is in tail position iff it is the last
 statement of its block AND that block is in tail position; if/else branches
-inherit the if's tail position; try / loop / switch bodies are non-tail
-(conservative — matches the Writer). The method body is tail.
+inherit the if's tail position, and a try's body and catch blocks the try's
+(there is no `finally` in the output); loop / switch bodies are non-tail
+(conservative). The method body is tail.
 
 Safety invariant checked per <clinit>: `text_return_kept >= oracle_non_tail`.
 A violation means the Writer dropped a return the oracle proves is NOT terminal —
@@ -57,14 +58,14 @@ def _collect(node, is_tail):
             for b in node[3]:
                 out += _collect(b, is_tail)
         return out
-    if tag == "TryStatement":  # [Try, null, tryBlock, [catch...]] — non-tail
+    if tag == "TryStatement":  # [Try, null, tryBlock, [catch...]]
         if len(node) > 2:
-            out += _collect(node[2], False)
+            out += _collect(node[2], is_tail)
         if len(node) > 3 and isinstance(node[3], list):
             for cat in node[3]:
                 if isinstance(cat, list):
                     for part in cat:
-                        out += _collect_deep(part, False)
+                        out += _collect_deep(part, is_tail)
         return out
     # loops / switch / anything else — conservative non-tail
     for sub in node[1:]:
@@ -100,15 +101,32 @@ def _iter_clinit(dk):
                 yield m
 
 
+def test_the_oracle_tells_a_tail_return_from_a_nested_one():
+    """The structurer leaves a <clinit> by reaching its end, so no corpus method
+    carries a non-tail return: the oracle's answer is checked on built trees."""
+    ret = ["ReturnStatement", None]
+    call = ["ExpressionStatement", ["MethodInvocation"]]
+
+    def block(*s):
+        return ["BlockStatement", None, list(s)]
+
+    if_ret = ["IfStatement", None, ["Local", "v0"], [block(ret)]]
+    try_ret = ["TryStatement", None, block(ret), [[["decl"], block(ret)]]]
+    loop_ret = ["WhileStatement", None, ["Local", "v0"], block(ret)]
+    assert _collect(block(call, ret), True) == [True]
+    assert _collect(block(if_ret, ret), True) == [False, True]
+    assert _collect(block(call, if_ret), True) == [True]
+    assert _collect(block(try_ret), True) == [True, True]
+    assert _collect(block(try_ret, call), True) == [False, False]
+    assert _collect(block(loop_ret), True) == [False]
+
+
 def test_no_non_tail_return_dropped():
     """Across every <clinit>, the Writer never drops a return the oracle proves
     is non-tail, and the oracle finds every return-void the AST carries."""
     total = 0
     unsafe = []
     undercount = 0
-    discriminating = (
-        0  # methods where the oracle found a non-tail return (proves it bites)
-    )
     for apk in APKS:
         try:
             dk = dexllm.DexKit(apk)
@@ -128,8 +146,6 @@ def test_no_non_tail_return_dropped():
                 undercount += 1  # oracle missed a return-void → invariant is vacuous
             non_tail = sum(1 for x in marks if not x)
             kept = sum(1 for line in txt.split("\n") if line.strip() == "return;")
-            if non_tail:
-                discriminating += 1
             if (
                 kept < non_tail
             ):  # Writer dropped a return the oracle says is NOT terminal
@@ -137,7 +153,4 @@ def test_no_non_tail_return_dropped():
 
     assert total > 0, "no <clinit> exercised"
     assert undercount == 0, f"oracle under-counted return-voids in {undercount} methods"
-    assert (
-        discriminating > 0
-    ), "oracle never found a non-tail return — not discriminating"
     assert not unsafe, f"{len(unsafe)} <clinit> dropped a NON-tail return: {unsafe[:5]}"

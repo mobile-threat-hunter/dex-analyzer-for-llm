@@ -3527,6 +3527,159 @@ but the update block is shared by two paths and written on one of them only
 dexllm#139 are the loop-follow family, unchanged; a `do-while` outer loop is
 never a `continue` target (its back edge is its latch).
 
+### The statement layout is one tree, checked against the control flow (dexllm#142-#147, #114, #116, #99, dexllm#105, 2026-12-24)
+
+DAD's Writer decides the layout of the body WHILE it prints it, from flags the
+structuring passes leave on the nodes, and the AST emitter decided it again. A
+block two paths reach was written under whichever the walk met first and the
+other path fell through (dexllm#114, #146), a switch arm inlined the next case
+and dropped its label (#142), a finished switch still got a `break;` (#143), a
+handler loop inside an enclosing loop's `try` ran into an invented `return;`
+(#144), a handler that IS a loop header vanished with its `try` (#145), and an
+initializer's exit tail was written with a `return;` (#116). Each had been
+patched, or reverted as unpatchable (#114), at the emitters; none is an emitter
+defect. Beyond-DAD throughout, no `*DADFaithful` sibling.
+
+**Four pieces.**
+
+* `region.{h,cpp}` -- `PlanRegions` runs DAD's walk ONCE and leaves a `Region`
+  tree (Seq / Stmts / If / Loop / Switch / Try / Block / Jump / Decl). The
+  Writer and the JSONWriter render that tree and decide nothing, so text and AST
+  cannot disagree on layout.
+* `flow.{h,cpp}` -- `CaptureFlow` copies the control flow after `Simplify`,
+  before any structuring pass rewrites it. `CheckRegions` walks tree and flow
+  together as two automata (statements, test polarity, switch keys, the handler
+  each raising instruction reaches, in order) and names the first difference.
+* `restructure.cpp` -- used when the check fails: a dominator-based structurer
+  that writes each block once and expresses every remaining edge as a jump to a
+  labeled block or loop. Its result goes through the same check. A handler two
+  `try`s need is written after them and their clauses jump to it.
+* `CheckScopes` -- a layout may be right and still name a local outside the
+  block that declares it (a do-while test, a loop's exit code). Such a plan is
+  replaced too.
+
+An irreducible body has no layout in Java without a state variable and keeps
+DAD's; so does one past the structurer's size limits. Those are the only layouts
+that disagree with the bytecode, and each is MARKED, in the text and in the AST:
+`// control flow differs from the bytecode`. A body DAD's own walk cannot finish
+(1,500 `if`s or `try`s one after another used to be a DECOMPILE ERROR) goes
+straight to `restructure`. (A follow block that leads back to itself -- crafted
+input only -- counts as one it cannot finish.) When such a body is irreducible as
+well there is no layout to fall back on, and it stays a DECOMPILE ERROR.
+
+**Upstream of the tree:** a try range's END is a block leader when the code after
+it can throw (it used to join the `try`); a clause that can never run is dropped
+(d8 lists them, javac rejects them); catch edges keep the VM's order through
+`SplitIfNodes` / `Simplify`, and two handlers merge only when nothing is tried
+between them; `PlaceDeclarations`' declarations survive short-circuit and loop
+merges.
+
+**dexllm#99, in the dataflow:** a handler was reached by every definition at its
+block's END. `BasicReachDef::SeenByHandlers` gives it the definitions live at an
+instruction that can throw. That ends the constant/reference conflation of
+`pushDynamicShortcut`, which now ends `return false;` (dexllm#147), and the two
+classes named in #99.
+
+**dexllm#105, the harness:** `scripts/javac_gate.py OFF.so ON.so` compiles each
+changed method ALONE, in its own class, against stubs of the app's own classes
+generated from the dex, so an unparseable neighbour hides nothing and a wrong
+type at an app call is an error. `BROKE` is a method that compiled before; a name
+the text uses outside the scope that declares it is an error too, so a method is
+not "clean" because the gate could not see its fault. The gate itself had two
+faults found late: a marker comment on a method's header line swallowed the `{` of
+the generated class; and a stub of a nested interface was wrong.
+
+**Measured (a/b OFF = v0.38.0 `31cca60d` vs ON `ac7f14c3`, SAME capture):**
+262,612 methods of 34 `test_apk/APK` files: text changed 9,212 (5,114 distinct
+before/after pairs), text the same and AST changed 3,187 (the `pc_map` of loop
+closers and of `break` / `continue`), DECOMPILE ERROR 0 -> 0; 51 bodies carry the
+marker, each in text and AST alike. On an instrumented build of an earlier
+candidate the checker refused DAD's own layout on 3,850 of 187,665 bodies: 3,797
+were replaced by one it accepts, 53 were irreducible.
+
+javac gate over 5,467 changed distinct methods, corpus and fixtures: **clean
+2,234 -> 4,846, errors 9,571 -> 2,304**; `cannot find symbol` 5,846 -> 57 (a name
+outside the scope that declares it), `might not have been initialized` 1,257 ->
+188, `already caught` 199 -> 6, `missing return` 143 -> 26, `unreachable` 66 -> 0,
+`already defined` 29 -> 1, return outside a method 13 -> 0. Type errors go 1,228
+-> 1,315 with the code that is now reached. **35 BROKE**, each read:
+
+* 31 are `throwing-opcodes.dex`, written for this change: the dead value a handler
+  sees raised is now kept, and it shares a register, so a name and a type, with
+  the exception (dexllm#104).
+* `TestActivity.foo`, `GifHeaderParser.readBlock` and the `handlerSeesEach`
+  fixture are assigned on every path the bytecode has, which javac's definite
+  assignment cannot see across a `catch`.
+* `SimpleDecoderAudioRenderer.render` merges four clauses into a variable typed
+  `Throwable` where the callee takes `Exception` (dexllm#135); before, the drain
+  loops were outside the `try` and three clauses empty.
+
+**Gates:** ctest 29/29; pytest 2,743 passed, 25 skipped (corpus-less 2,285 / 483,
+narrowed to `multidex.apk` 2,606 / 162); sweep over 242,519 methods of 21,374
+classes with 0 crash / error / empty / timeout; one hash over three
+`PYTHONHASHSEED`s; `check_dad_boundary.sh`, black, ruff and mypy clean.
+
+**71 mutants of the C++, all killed** (`pmut.py`: five private trees, one control
+each, a build failure or an unchanged `.so` md5 is not a kill). Survivors
+of earlier runs each had a reason: three removed a check nothing can reach, so the
+check went (`Throwable` read as a catch-all among them); one was equivalent; one
+needed a fixture nobody had written (`keptAcrossMultiCatches`). A first harness
+edited sources in place and linked a stale object of the PREVIOUS mutant when an
+mtime did not move -- kills that were not.
+
+**Three review rounds, two reviewers each**; every confirmed finding is
+fixed and is a fixture. What they had in common: a block with TWO roles. It is the
+successor and the handler of one block (`handlerIsNext`, `emptyHandlerIsNext`), the
+handler of two ranges with different types (`bareHandlerOfTwoTypes`), listed twice
+in one try (`handlerTwiceInAList`), a clause for everything into a typed one's code
+(`catchAllIntoTyped`), or the exception variable of one clause and an ordinary
+local of the next (`keptAcrossClauses`, `keptAcrossMultiCatch`). Each was a
+container holding ONE answer per block.
+
+**What may cross a `try` edge, or a call.** Moving a value over a try edge changes
+which handler sees its exception, and only calls were kept in place. `MayThrow`
+says what each expression can raise (nothing, an Error, an unchecked exception,
+anything) and a value moves only where the same clauses would see it. A string
+constant is let IN, never out: folding `"x"` into the call it is an argument of is
+worth more than the OutOfMemoryError nobody catches. A cast or an integer division
+also keeps its place among calls and stores, because the call after it runs only
+when it did not throw (`Checks`); a null dereference is not counted, since reads of
+a stable field are not ordered either (dexllm#125). A call is not carried out of a
+loop it runs in. A value nothing reads stays when a handler sees it throw
+(`HandlerNeeds`).
+
+**A parameter is not a constant.** RegisterPropagation takes a parameter, and a
+cast of one, for a constant, and a constant may go anywhere: `int t = b; b = a;
+a = t;` came out as `b = a; a = b;`. It now asks `ClearPath` for the parameter's
+register as for any other. Inherited from DAD.
+
+**One block, one clause (closes the dexllm#132 union residual).** Two `try` ranges
+may enter one handler address with different types, and d8 shares equal clauses of
+one list with another handler between them. The snapshot gives each further type
+set an entry block of its own that runs on into the shared code
+(`SplitSharedHandlers`). A block may also be both the successor and the handler of
+another (an empty clause before an `if`): `SplitIfNodes` and `Simplify` kept one of
+the two edges and lost the `try`.
+
+**Fuzzed**, each program run on a JVM from the decompiled Java against the bytecode
+it came from: 40,000 generated region bodies (31,359 checked, 8,580 irreducible and
+marked, 0 mismatches, 42 whose DAD walk fails, 19 reducible ones marked, below);
+8 seeds x 250 smali bodies, and 10 seeds x 150 Java programs through d8 release and
+debug: no unmarked difference. One Java program 'differed' because the original
+itself never ends and the harness cut both off.
+
+**Residuals, recorded:** 51 irreducible corpus bodies (Kotlin coroutine state
+machines) and the `twoEntries` / `caughtNowhere` fixtures keep DAD's layout, wrong as before, and
+marked; one whose DAD layout fits the flow but names a local out of scope is not
+marked. A `try` holding only a `monitor-enter`, `const-method-handle` or
+`const-method-type`, which neither emitter writes, loses its handler. A dead
+instruction that throws where no handler sees it is dropped, as before. A clause
+for a superclass ahead of one for its subclass, and a multi-catch of the two, are
+written as the try table has them and javac refuses them. A handler that is split
+per caught type and loops into itself makes the split graph irreducible: marked,
+seen by the fuzzer only. Seven of the 51 would become reducible by duplicating one
+small block that cannot throw; not done.
+
 ### `verify()` valid means loadable, on every header shape ART accepts (dexllm#148, 2026-12-10)
 
 A dex whose header carried a non-empty LINK section verified `valid` /

@@ -115,11 +115,10 @@ HOISTED = {
         "T.use(v0);",
         "return v0;",
     ],
-    # read by the try's own catch. (The `v0 = null` before the try is lost --
-    # a definition reached only over the exception edge; pre-existing, the
-    # pre-fix build loses it too.)
+    # read by the try's own catch, where it is still the null of before the try
+    # when `T.get()` throws (dexllm#99)
     "hoistIntoCatch()Ljava/lang/Object;": [
-        "Object v0;",
+        "Object v0 = null;",
         "try {",
         "v0 = T.get();",
         "T.use(v0);",
@@ -132,75 +131,72 @@ HOISTED = {
 
 HOISTED.update(
     {
-        # a catch def and a normal-path def meet in one return: one variable
+        # a catch def and a normal-path def meet in one return: one variable.
+        # The try covers only `T.after()`, so `T.get()` is outside it
         "catchDefShared()Ljava/lang/Object;": [
             "Object v0;",
             "try {",
             "T.after();",
-            "v0 = T.get();",
             "} catch (Exception v1) {",
             "v0 = null;",
+            "return v0;",
             "}",
+            "v0 = T.get();",
             "return v0;",
         ],
     }
 )
 
-# the catch returns, so everything after the get() is inside the try and the
-# local never leaves it: nothing to hoist
-NOT_HOISTED = {
-    "hoistCatchReturns()Ljava/lang/Object;": [
-        "try {",
-        "Object v0_0 = T.get();",
-        "T.use(v0_0);",
-        "return v0_0;",
-        "} catch (Exception v1) {",
-        "return null;",
-        "}",
-    ],
-}
+HOISTED.update(
+    {
+        # the try covers only the get(): the use after it is not protected, so the
+        # local leaves the try
+        "hoistCatchReturns()Ljava/lang/Object;": [
+            "Object v0_0;",
+            "try {",
+            "v0_0 = T.get();",
+            "} catch (Exception v1) {",
+            "return null;",
+            "}",
+            "T.use(v0_0);",
+            "return v0_0;",
+        ],
+    }
+)
 
-# shapes the remap must NOT touch, pinned as rendered -- each is what the
-# pre-fix build renders too
-LEFT_ALONE = {
-    # NESTED: the outer handler also covers the inner try's block. The stale
-    # follow is what keeps the inner try inside the outer; remapping it would
-    # take use3() out of the outer handler's protection. The outer catch names
-    # its handler's type, Exception (it read IOException, the shared
-    # register's last write, until dexllm#130).
+# overlapping try ranges and a try inside a loop
+NESTED = {
+    # the outer handler also covers the inner try's block, so that block has two
+    # handlers, IOException first; `T.after()` is outside both
     "nestedTry()V": [
         "try {",
         "T.use2();",
+        "} catch (Exception v0) {",
+        "return;",
+        "}",
         "try {",
         "T.use3();",
         "} catch (java.io.IOException v0) {",
+        "} catch (Exception v0) {",
+        "return;",
         "}",
         "T.after();",
         "return;",
-        "} catch (Exception v0) {",
-        "return;",
-        "}",
     ],
-    # the first try is a do-while HEADER: the loop body is walked over the
-    # header's own edges, so a remapped follow would split the loop between the
-    # two tries. This rendering is itself wrong (the loop body is cut short) --
-    # a loop/try region-structuring defect of its own, not this one.
+    # the first try is the loop header; both tries are inside the loop
     "loopHeadTry(I)V": [
-        "try {",
         "do {",
+        "try {",
         "T.use2();",
-        "} while(p2 != 0);",
-        "return;",
         "} catch (Exception v0) {",
+        "}",
         "try {",
         "T.use3();",
         "} catch (Exception v0) {",
         "}",
         "p2--;",
-        "if (p2 == 0) {",
-        "}",
+        "} while(p2 != 0);",
         "return;",
-        "}",
     ],
 }
 
@@ -231,11 +227,6 @@ def test_a_local_used_outside_its_try_is_declared_before_it(dk, member):
     assert _body(dk.decompile_method(f"LT;->{member}")) == HOISTED[member]
 
 
-@pytest.mark.parametrize("member", sorted(NOT_HOISTED))
-def test_a_local_that_stays_in_its_try_is_not_hoisted(dk, member):
-    assert _body(dk.decompile_method(f"LT;->{member}")) == NOT_HOISTED[member]
-
-
 @pytest.mark.parametrize("member", sorted(HOISTED))
 def test_the_ast_declares_it_before_the_try_too(dk, member):
     """Both emitters call the shared ScopeEscapingDefs; the AST must carry the
@@ -244,12 +235,13 @@ def test_the_ast_declares_it_before_the_try_too(dk, member):
     kinds = [s[0] for s in top]
     i = kinds.index("TryStatement")
     assert kinds[i - 1] == "LocalDeclarationStatement", kinds
-    assert top[i - 1][1] is None, top[i - 1]  # declared, not initialised
+    # declared, and initialised only when a value from before the try is read
+    assert (top[i - 1][1] is not None) == (" = " in HOISTED[member][0]), top[i - 1]
 
 
-@pytest.mark.parametrize("member", sorted(LEFT_ALONE))
-def test_a_nested_or_loop_header_try_is_left_alone(dk, member):
-    assert _body(dk.decompile_method(f"LT;->{member}")) == LEFT_ALONE[member]
+@pytest.mark.parametrize("member", sorted(NESTED))
+def test_a_nested_or_loop_header_try_covers_its_own_code(dk, member):
+    assert _body(dk.decompile_method(f"LT;->{member}")) == NESTED[member]
 
 
 @pytest.mark.parametrize("member", sorted(SIBLINGS))
@@ -285,7 +277,9 @@ def test_a2dp_on_create_keeps_its_registrations_outside_the_try(loadable_apks):
     require_corpus_shape(bool(hits), "a2dp main.onCreate", "dexllm#122")
 
 
-_DECL = re.compile(r"^\s*[\w.$]+(?:\[\])* ([vp]\d+(?:_\d+)?)(?: =|;)")
+_DECL = re.compile(
+    r"^\s*(?!(?:return|throw) )[\w.$]+(?:\[\])* ([vp]\d+(?:_\d+)?)(?: =|;)"
+)
 
 
 def _out_of_scope_uses(text):
@@ -353,9 +347,21 @@ def test_hoisted_declarations_come_out_in_one_fixed_order(dk):
 
 
 def test_a_catch_variable_is_never_hoisted(dk):
-    """catchVarShared: a sibling handler writes the catch variable. Hoisting it
-    printed `Throwable v0;` beside `catch (Throwable v0)` -- javac: already
-    defined. The clause names h1's type, IOException (dexllm#130)."""
+    """catchVarShared: a sibling handler writes the catch variable, and the
+    `throw` both reach reads it. `Throwable v0;` beside `catch (Throwable v0)`
+    is a javac error (already defined), so the clause binds a name of its own
+    and assigns the shared local."""
     body = _body(dk.decompile_method("LT;->catchVarShared()V"))
-    assert "Throwable v0;" not in body, body
-    assert "} catch (java.io.IOException v0) {" in body, body
+    assert body == [
+        "Throwable v0;",
+        "try {",
+        "T.after();",
+        "return;",
+        "} catch (java.io.IOException v0_e) {",
+        "v0 = v0_e;",
+        "T.use(v0);",
+        "} catch (Throwable v1) {",
+        "v0 = v1;",
+        "}",
+        "throw v0;",
+    ], body

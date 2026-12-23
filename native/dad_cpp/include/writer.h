@@ -22,9 +22,9 @@
 #include "basic_blocks.h"
 #include "graph.h"
 #include "instruction.h"
-#include "jump_scopes.h"
 #include "method_snapshot.h"
 #include "node.h"
+#include "region.h"
 
 namespace dexkit::dad {
 
@@ -53,19 +53,14 @@ public:
     }
 
 private:
-    // ─── Node-level emission ─────────────────────────────────────────────
-    bool EmitsNothing(NodeBase* node) const;
-    bool IsContinue(NodeBase* node) const;
-    bool FollowEndsBody(NodeBase* follow) const;
-    bool FallsToNextCase(NodeBase* n) const;
-    void VisitNode(NodeBase* node);
-    void EmitStatement(StatementBlock* stmt);
-    void EmitReturn(ReturnBlock* ret);
-    void EmitThrow(ThrowBlock* thr);
-    void EmitIf(CondBlock* cond);
-    void EmitLoop(LoopBlock* loop);
-    void EmitSwitch(SwitchBlock* sw);
-    void EmitTry(TryBlock* tb);
+    // ─── Region-level emission ───────────────────────────────────────────
+    void WriteRegion(const Region& r);
+    void WriteBlock(const Region& r);  // one indent in
+    void WriteTest(const Test& t);
+    void WriteIf(const Region& r);
+    void WriteLoop(const Region& r);
+    void WriteSwitch(const Region& r);
+    void WriteTry(const Region& r);
 
     // ─── IR-level emission ───────────────────────────────────────────────
     // Emits a statement form (no trailing semicolon — VisitIns adds it).
@@ -93,11 +88,6 @@ private:
         pc_map_.emplace_back(line, ir->source_byte_off);
     }
     void RecordLine(const IRForm* ir) { RecordLineAt(current_line_, ir); }
-    // D-3 — representative offset-bearing IR for a condition/loop/switch header.
-    // Mirrors dast.cpp get_cond_block's short-circuit/loop dispatch so compound
-    // `(a && b) || c` headers resolve through Condition::get_ins() (concats arms)
-    // instead of the empty BasicBlock::ins on a ShortCircuitBlock.
-    const IRForm* CondReprIns(CondBlock* node);
     void IncIndent(int n = 1) { indent_ += 4 * n; }
     void DecIndent(int n = 1) { indent_ -= 4 * n; }
     std::string Space() const { return std::string(indent_, ' '); }
@@ -112,37 +102,13 @@ private:
     // ─── State ───────────────────────────────────────────────────────────
     const MethodSnapshot* snap_;
     const Graph* graph_;
-    // dexllm#122 — ScopeEscapingDefs' per-method index, built at the first try.
-    std::shared_ptr<const struct ScopeIndex> scope_index_;
-    const struct ScopeIndex* ScopeIndexFor();
     std::string buffer_;
     int indent_ = 0;
-    int depth_ = 0;  // VisitNode recursion depth (stack-overflow guard)
 
     // D-3 — pc_map harvest state.
     uint32_t current_line_ = 1;
     std::vector<std::pair<uint32_t, uint32_t>> pc_map_;
 
-    // Structural follow stacks (DAD: writer.loop_follow / if_follow / ...).
-    std::vector<NodeBase*> loop_follow_{nullptr};
-    std::vector<NodeBase*> if_follow_{nullptr};
-    std::vector<NodeBase*> switch_follow_{nullptr};
-    std::vector<NodeBase*> latch_node_{nullptr};
-    std::vector<NodeBase*> try_follow_{nullptr};
-    // Beyond-DAD (dexllm#138): the LoopBlock whose header a back edge reaches
-    // as `continue` -- an endless or pretest loop; nullptr for a posttest one,
-    // whose back edge is its latch. loop_tail_: falling off here reaches that
-    // back edge, so the edge needs no statement (see Writer::VisitNode).
-    std::vector<NodeBase*> loop_head_{nullptr};
-    bool loop_tail_ = false;
-    // dexllm#139 / dexllm#141: loops and switches, for labeled break/continue.
-    JumpScopes jumps_;
-    std::unordered_set<NodeBase*> written_latches_;  // posttest tests written
-    // loop_follow_.size() when the current switch case began (dexllm#138)
-    size_t case_loop_depth_ = static_cast<size_t>(-1);
-    std::unordered_set<NodeBase*> visited_;
-    NodeBase* next_case_ = nullptr;
-    bool need_break_ = true;
     bool is_constructor_ = false;
     // Beyond-DAD: <clinit> (static initializer) carries ACC_CONSTRUCTOR in dex,
     // so DAD renders it as `static <ClassName>()` with a trailing `return;` —
@@ -150,16 +116,8 @@ private:
     // compile error inside an initializer, JLS §8.7). Set in WriteMethod;
     // consumed by the header emission and visit_return_void.
     bool is_clinit_ = false;
-    // TAIL POSITION — true while emitting a statement whose completion ends the
-    // method with no further code on any path (structural, tracked through the
-    // Emit* recursion, NOT via indent). A <clinit>'s return-void is dropped iff
-    // it is in tail position: fall-through is then equivalent to `return`, and
-    // `return` is illegal in an initializer (JLS §8.7). Propagated true through
-    // the top-level statement chain and into if/else branches whose `if` has NO
-    // follow (the if is itself the tail); set false inside loops / switch / try
-    // and non-tail branches, so a genuinely-early return (code executes after it)
-    // is KEPT DAD-faithful. Only READ when is_clinit_, so non-<clinit> output is
-    // byte-identical regardless of this flag.
+    // Region::tail of the block being written; read by visit_return_void, for a
+    // `<clinit>` only.
     bool tail_pos_ = false;
     // DAD: writer.py: self.skip — set by visit_invoke when ThisParam.<init>()
     // is elided. Consumed by the NEXT write_ind which suppresses its indent.

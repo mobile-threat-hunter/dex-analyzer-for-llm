@@ -2,6 +2,7 @@
 // See include/dataflow.h for entity list & status.
 
 #include "dataflow.h"
+#include "flow.h"
 
 #include <algorithm>
 #include <deque>
@@ -92,7 +93,31 @@ BasicReachDef::BasicReachDef(Graph& graph,
                 if (!vals.empty()) DB[node].insert(*vals.rbegin());
             }
         }
+        if (g.catch_edges.count(node) == 0) continue;
+        Raised& raised = raised_[node];
+        std::map<std::string, int> live;
+        for (const auto& [i, ins] : LocWithIns(node)) {
+            if (!ins) continue;
+            if (MayThrow(*ins) != Raises::Nothing) {
+                raised.any = true;
+                for (const auto& [_, loc] : live) raised.defs.insert(loc);
+            }
+            const std::string reg = GetLhsKey(ins);
+            if (reg.empty()) continue;
+            live[reg] = i;
+            if (!raised.any) raised.written.insert(reg);
+        }
     }
+}
+
+std::set<int> BasicReachDef::SeenByHandlers(NodeBase* node) {
+    const Raised& raised = raised_[node];
+    if (!raised.any) return {};
+    std::set<int> seen = R[node];
+    for (const auto& reg : raised.written)
+        for (int loc : def_to_loc[reg]) seen.erase(loc);
+    seen.insert(raised.defs.begin(), raised.defs.end());
+    return seen;
 }
 
 void BasicReachDef::run() {
@@ -104,10 +129,16 @@ void BasicReachDef::run() {
 
         // DAD: newR = set(); for pred in g.all_preds(node): newR.update(A[pred])
         std::set<int> newR;
-        for (NodeBase* pred : g.all_preds(node)) {
-            const auto& a = A[pred];
-            newR.insert(a.begin(), a.end());
-        }
+        if (auto from = g.reverse_edges.find(node); from != g.reverse_edges.end())
+            for (NodeBase* pred : from->second) {
+                const auto& a = A[pred];
+                newR.insert(a.begin(), a.end());
+            }
+        if (auto from = g.reverse_catch_edges.find(node); from != g.reverse_catch_edges.end())
+            for (NodeBase* pred : from->second) {
+                const auto a = SeenByHandlers(pred);
+                newR.insert(a.begin(), a.end());
+            }
         if (!newR.empty() && newR != R[node]) {
             R[node] = newR;
             for (NodeBase* suc : g.all_sucs(node)) {
@@ -150,6 +181,16 @@ void BasicReachDef::run() {
 // =============================================================================
 // update_chain — DAD dataflow.py:80
 // =============================================================================
+static std::vector<NodeBase*> HandlersSeeing(Graph& graph, int loc, Raises raises);
+
+// Beyond-DAD: nothing reads the value defined at `loc`, but a handler runs when
+// computing it throws. DAD drops it. A read that can only fail to link (Kotlin's
+// dead `Unit.INSTANCE`) still goes.
+static bool HandlerNeeds(Graph& graph, int loc, const IRForm& ins) {
+    const Raises raises = MayThrow(ins);
+    return raises > Raises::Error && !HandlersSeeing(graph, loc, raises).empty();
+}
+
 void UpdateChain(Graph& graph, int loc, ChainMap& du, ChainMap& ud) {
     IRFormPtr ins = graph.get_ins_from_loc(loc);
     if (!ins) return;
@@ -177,7 +218,8 @@ void UpdateChain(Graph& graph, int loc, ChainMap& du, ChainMap& ud) {
                 if (!def_ins) continue;
                 if (def_ins->is_call()) {
                     def_ins->remove_defined_var();
-                } else if (def_ins->has_side_effect()) {
+                } else if (def_ins->has_side_effect() ||
+                           HandlerNeeds(graph, def_loc, *def_ins)) {
                     continue;
                 } else {
                     UpdateChain(graph, def_loc, du, ud);
@@ -186,6 +228,19 @@ void UpdateChain(Graph& graph, int loc, ChainMap& du, ChainMap& ud) {
             }
         }
     }
+}
+
+// Beyond-DAD: the handlers of the block holding `loc` that can see `raises`, in
+// order.
+static std::vector<NodeBase*> HandlersSeeing(Graph& graph, int loc, Raises raises) {
+    std::vector<NodeBase*> out;
+    auto it = graph.catch_edges.find(graph.get_node_from_loc(loc));
+    if (it == graph.catch_edges.end()) return out;
+    for (NodeBase* h : it->second) {
+        auto* bb = dynamic_cast<BasicBlock*>(h);
+        if (!bb || Sees(bb->catch_alternatives, raises)) out.push_back(h);
+    }
+    return out;
 }
 
 // =============================================================================
@@ -202,7 +257,7 @@ void DeadCodeElimination(Graph& graph, ChainMap& du, ChainMap& ud) {
             if (du.find(key) == du.end()) {
                 if (ins->is_call()) {
                     ins->remove_defined_var();
-                } else if (ins->has_side_effect()) {
+                } else if (ins->has_side_effect() || HandlerNeeds(graph, i, *ins)) {
                     continue;
                 } else {
                     UpdateChain(graph, i, du, ud);
@@ -255,9 +310,51 @@ static bool ContainsMemoryRead(const IRForm* e, const StableFieldFn* stable_fiel
     return false;
 }
 
+// Beyond-DAD: a cast or an integer division, whose exception depends on the
+// value it is given. A null dereference is not counted: reads of a stable field
+// are not ordered (dexllm#125), whatever they are read from.
+static bool Checks(const IRForm& e) {
+    return (dynamic_cast<const CheckCastExpression*>(&e) ||
+            dynamic_cast<const BinaryExpression*>(&e)) &&
+           RaisedBy(e) > Raises::Error;
+}
+
+static bool ContainsCheck(const IRForm* e, int depth = 0) {
+    if (!e) return false;
+    if (depth > 256 || Checks(*e)) return true;  // too deep: assume it might
+    for (const auto& [k, child] : e->var_map)
+        if (child.get() != e && ContainsCheck(child.get(), depth + 1)) return true;
+    for (const auto& r : e->get_rhs())
+        if (r.get() != e && ContainsCheck(r.get(), depth + 1)) return true;
+    return false;
+}
+
 static bool ClearPathNode(Graph& graph, const std::string& reg, int loc1,
                           int loc2, bool side_effects_block,
                           const LoopInfo* loops);
+
+// Beyond-DAD: can code run from one of `handlers` read the value `var` has when
+// the handler is entered?
+static bool ReadFrom(Graph& graph, const std::vector<NodeBase*>& handlers,
+                     const std::string& var) {
+    std::unordered_set<NodeBase*> seen;
+    std::vector<NodeBase*> work = handlers;
+    while (!work.empty()) {
+        NodeBase* n = work.back();
+        work.pop_back();
+        if (!seen.insert(n).second) continue;
+        bool written = false;
+        for (const auto& [_, ins] : LocWithIns(n)) {
+            if (!ins) continue;
+            const auto used = ins->get_used_vars();
+            if (std::find(used.begin(), used.end(), var) != used.end()) return true;
+            if ((written = GetLhsKey(ins) == var)) break;
+        }
+        const auto next = written ? graph.catch_edges[n] : graph.all_sucs(n);
+        work.insert(work.end(), next.begin(), next.end());
+    }
+    return false;
+}
 
 bool ClearPathNode(Graph& graph, const std::string& reg, int loc1, int loc2,
                    bool side_effects_block) {
@@ -277,10 +374,17 @@ static bool ClearPathNode(Graph& graph, const std::string& reg, int loc1,
             continue;
         }
         std::string lhs = GetLhsKey(ins);
+        if (reg == kHandlerReadReg) {
+            if (!lhs.empty() && ReadFrom(graph, loops->handlers, lhs)) return false;
+            continue;
+        }
         if (!reg.empty() && lhs == reg) return false;
         if (side_effects_block && ins->has_side_effect()) return false;
+        // Nor by a cast or a division: the call after it runs only when it did
+        // not throw.
         if (reg.empty() && loops && loops->reads_block &&
-            ContainsMemoryRead(ins.get(), loops->stable_field))
+            (ContainsMemoryRead(ins.get(), loops->stable_field) ||
+             ContainsCheck(ins.get())))
             return false;
     }
     return true;
@@ -407,18 +511,10 @@ bool ClearPath(Graph& graph, const std::string& reg, int loc1, int loc2,
 // =============================================================================
 // register_propagation — DAD dataflow.py:190
 // =============================================================================
-// Beyond-DAD (dexllm#122): do the blocks holding locs `a` and `b` have the same
-// exception handlers (catch edges, in order)?
-static bool SameExceptionHandlers(Graph& graph, int a, int b) {
-    NodeBase* na = graph.get_node_from_loc(a);
-    NodeBase* nb = graph.get_node_from_loc(b);
-    if (na == nb) return true;
-    auto ha = graph.catch_edges.find(na);
-    auto hb = graph.catch_edges.find(nb);
-    const bool ea = ha == graph.catch_edges.end() || ha->second.empty();
-    const bool eb = hb == graph.catch_edges.end() || hb->second.empty();
-    if (ea || eb) return ea == eb;
-    return ha->second == hb->second;
+// Beyond-DAD (dexllm#122): does what is raised at loc `a` reach the same
+// exception handlers as at loc `b`?
+static bool SameExceptionHandlers(Graph& graph, int a, int b, Raises raises) {
+    return HandlersSeeing(graph, a, raises) == HandlersSeeing(graph, b, raises);
 }
 
 // Beyond-DAD (dexllm#124): how many times does `ins` read `vid`? A node's
@@ -671,7 +767,9 @@ static std::vector<const IRForm*> EvalOrderOperands(const IRForm* e,
 struct EvalStep {
     int origin;
     bool writes;  // a call or a store: can change memory
-    bool reads;   // reads memory a write can change (a field or an element)
+    // reads memory a write can change (a field or an element), or is a cast or
+    // a division, which a write after it runs only after
+    bool reads;
     bool from_def;
 };
 
@@ -714,6 +812,7 @@ static void CollectEvalSteps(
     if (auto* se = dynamic_cast<const StaticExpression*>(e))
         reads = !stable_field ||
                 !stable_field(se->clsdesc(), se->name(), se->ftype(), true);
+    reads |= Checks(*e);
     if (writes || reads) out.push_back({origin, writes, reads, from_def});
 }
 
@@ -811,7 +910,14 @@ void RegisterPropagation(Graph& graph, ChainMap& du, ChainMap& ud,
                     auto rhs_vec = orig_ins->get_rhs();
                     IRFormPtr rhs = rhs_vec.empty() ? nullptr : rhs_vec[0];
                     const bool rhs_is_const = rhs && rhs->is_const();
-                    if (!rhs_is_const) {
+                    if (rhs_is_const) {
+                        // Beyond-DAD: a parameter, or a cast of one, counts as
+                        // a constant, but its register can be written again.
+                        bool safe = true;
+                        for (const auto& var2 : orig_ins->get_used_vars())
+                            safe = safe && ClearPath(graph, var2, loc, i, false, &loops);
+                        if (!safe) continue;
+                    } else {
                         VarLocKey du_key{var, loc};
                         auto duit = du.find(du_key);
                         if (duit == du.end()) continue;
@@ -849,6 +955,55 @@ void RegisterPropagation(Graph& graph, ChainMap& du, ChainMap& ud,
                                        &loops))
                             continue;
                     }
+                    // Beyond-DAD (dexllm#122): a call can throw, and so can a
+                    // cast, a division or a field read; which handler catches
+                    // it is a property of the block it is in. Moving it into a
+                    // block with different handlers (a constructor before a
+                    // `try`, folded into its use inside it) changes what the
+                    // method does on an exception -- and empties the block the
+                    // try's structuring was anchored on. DAD propagates anyway.
+                    // Every use is asked, so a value read in several places is
+                    // not computed twice for being movable to only one of them.
+                    if (rhs) {
+                        const Raises raises = MayThrow(*rhs);
+                        // A string may go into a `try`, not out of one.
+                        auto* k = dynamic_cast<const Constant*>(rhs.get());
+                        const bool in = k && k->get_type() == "Ljava/lang/String;" &&
+                                        HandlersSeeing(graph, loc, raises).empty();
+                        const auto uses = du.find(VarLocKey{var, loc});
+                        const bool all =
+                            in || uses == du.end() ||
+                            std::all_of(uses->second.begin(), uses->second.end(),
+                                        [&](int use) {
+                                            return SameExceptionHandlers(graph, loc, use,
+                                                                         raises);
+                                        });
+                        if (!all) continue;
+                        // Nor past a write to a variable its handler reads:
+                        // `x = f(); n = 2; use(x)` ran f() with the old `n`.
+                        if (raises > Raises::Error && uses != du.end()) {
+                            loops.handlers = HandlersSeeing(graph, loc, raises);
+                            if (!loops.handlers.empty() &&
+                                !std::all_of(uses->second.begin(), uses->second.end(),
+                                             [&](int use) {
+                                                 return ClearPath(graph, kHandlerReadReg,
+                                                                  loc, use, false, &loops);
+                                             }))
+                                continue;
+                        }
+                        // Nor does it move past a side effect, for every use
+                        // again: `x = (T) p; f(); x.g()` calls f() only when
+                        // the cast did not throw. A cast of a parameter counts
+                        // as a constant, so nothing above asked.
+                        if (ContainsCheck(rhs.get()) && !orig_ins->has_side_effect() &&
+                            uses != du.end() &&
+                            !std::all_of(uses->second.begin(), uses->second.end(),
+                                         [&](int use) {
+                                             return ClearPath(graph, {}, loc, use, true,
+                                                              &loops);
+                                         }))
+                            continue;
+                    }
                     if (orig_ins->has_side_effect()) {
                         // Beyond-DAD (dexllm#124): an instruction that reads
                         // the register twice (`invoke {v1, v3, v0, v0}`) would
@@ -863,14 +1018,6 @@ void RegisterPropagation(Graph& graph, ChainMap& du, ChainMap& ud,
                             ClearPath(graph, /*reg=*/{}, loc, i, true, &loops);
                         loops.reads_block = false;
                         if (!clear) continue;
-                        // Beyond-DAD (dexllm#122): a call can throw, and which
-                        // handler catches it is a property of the block it is
-                        // in. Moving it into a block with different handlers
-                        // (a constructor before a `try`, folded into its use
-                        // inside it) changes what the method does on an
-                        // exception -- and empties the block the try's
-                        // structuring was anchored on. DAD propagates anyway.
-                        if (!SameExceptionHandlers(graph, loc, i)) continue;
                         // Beyond-DAD (dexllm#126): a call runs where it is
                         // written. Moving it into a block that some path from
                         // its own block skips (`x = f(); if (c) use(x)` ->
@@ -880,6 +1027,11 @@ void RegisterPropagation(Graph& graph, ChainMap& du, ChainMap& ud,
                         NodeBase* def_node = graph.get_node_from_loc(loc);
                         NodeBase* use_node = graph.get_node_from_loc(i);
                         if (def_node != use_node) {
+                            // Nor out of a loop it runs in: `do { x = f(); }
+                            // while (c); use(x)` calls f() every time round.
+                            if (loops.cycles.count(def_node) &&
+                                ReachesAvoiding(graph, def_node, use_node))
+                                continue;
                             auto key = std::make_pair(def_node, use_node);
                             auto it = exits_avoiding.find(key);
                             if (it == exits_avoiding.end())

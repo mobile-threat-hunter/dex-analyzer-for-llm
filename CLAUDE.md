@@ -107,6 +107,7 @@ Each line is a rule that an earlier defect paid for. The full record of each (me
 - Batch / CI / automation code MUST decompile through `safe_decompile_*` ([safe.py](src/dexllm/safe.py)) — it guards hangs, not crashes.
 - Where DAD branches on a `.type.is_*` data flag or reads a live `@property`, the port reads that flag / reproduces that value at the field every reader touches — not C++ RTTI, not a parallel accessor nobody calls (`LoopType`, `TryBlock.num`). Where DAD sets an attribute at lazy first-touch (`in_catch`), reproduce first-touch semantics.
 - `Construct` builds only REACHABLE blocks, in DAD's bfs order (exception handlers before children; a conditional's children are `[fall-through, branch-target]`). The entry block is the one holding the first instruction, not block 0.
+- `PlanRegions` ([region.h](native/dad_cpp/include/region.h)) decides the statement layout ONCE; the Writer and the AST only render its tree -- no flow decision goes into an emitter. The tree is checked (`CheckRegions`, `CheckScopes`) against the flow captured before structuring, and `Restructure` replaces it when it disagrees; an irreducible body has no such layout and keeps DAD's. A new `Region` kind or IR side effect goes into the checker in the same change.
 - Never let a pointer-keyed container's iteration order reach the output; sort by post-order `num` (ties → name). Output must be byte-identical across processes and `PYTHONHASHSEED`s.
 
 **Typing and constants**
@@ -131,7 +132,7 @@ Each line is a rule that an earlier defect paid for. The full record of each (me
 - New dexllm code goes in `native/core_ext/`, not the vendored tree. A change inside `vendor/` needs a `dexllm` marker and an entry in [docs/dexkit-vendor-divergences.md](docs/dexkit-vendor-divergences.md); `tests/test_vendor_baseline.py` checks it. Census: 136 vendored files, 125 byte-identical to upstream, 11 modified, 0 added.
 
 **Honest output**
-- Refuse or MARK; never fabricate. Input the pipeline cannot render straight says so in the text and the AST alike (`// no instructions`, `// entry is not at offset 0`, `// control enters at a non-instruction offset`, `/* invoke-custom */`, a `// = …` comment for an initializer with no Java expression form); an unresolvable operand renders nothing rather than a plausible value.
+- Refuse or MARK; never fabricate. Input the pipeline cannot render straight says so in the text and the AST alike (`// no instructions`, `// entry is not at offset 0`, `// control enters at a non-instruction offset`, `// control flow differs from the bytecode`, `/* invoke-custom */`, a `// = …` comment for an initializer with no Java expression form); an unresolvable operand renders nothing rather than a plausible value.
 - Hostile text reaching a `//` comment goes through `CommentSafe` (no backslash survives; controls become `<U+XXXX>`). A string LITERAL keeps ART's exact UTF-16 code units; an IDENTIFIER is rendered readably — both are README claims.
 - The D-3 `pc_map` is observed at emit and never changes the text or the AST tree.
 
@@ -150,6 +151,7 @@ Each line is a rule that an earlier defect paid for. The full record of each (me
 
 **Measuring a change**
 - a/b OFF vs ON with the SAME script, both `.so` md5 asserted (the md5 in site-packages, after `pip install -e .`), each source in a subprocess judged by exit status. A corpus that cannot reach the mechanism proves only 0-regression: add a crafted or authored fixture that makes it fire.
+- A change to method text also runs [scripts/javac_gate.py](scripts/javac_gate.py) `OFF.so ON.so` (dexllm#105): each changed method compiled ALONE against stubs of the app's classes, so a BROKE line is a method that compiled before. Justify each one. A whole-class javac run cannot see a wrong type fed by the app's own calls.
 - Guards: build and run mutants (a build failure is not a kill); prefer committed fixtures under `tests/data/` (authored with javac + d8 or smali, source beside them) so they run in the corpus-less CI leg; a corpus fact must SKIP via `conftest.require_corpus_shape`, never fail, when `$DEXLLM_TEST_APK` narrows the corpus.
 - Published counts name their predicate.
 

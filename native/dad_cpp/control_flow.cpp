@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <numeric>
+#include <set>
 #include <utility>
 
 namespace dexkit::dad {
@@ -432,6 +434,10 @@ NodeBase* MergeShortCircuit(Graph& graph,
     idom.erase(node1);
     idom.erase(node2);
     new_node->CopyFrom(*node1);
+    // DAD drops what PlaceDeclarations put on the two blocks, and the variable is
+    // then declared by whichever branch writes it first.
+    for (CondBlock* node : {node1, node2})
+        for (const auto& var : node->var_to_declare) new_node->add_variable_declaration(var);
 
     // DETERMINISM: lpreds/ldests are pointer-keyed unordered_sets, so iterating
     // them to add_edge wires new_node's pred/suc vectors in ASLR-dependent order.
@@ -580,6 +586,9 @@ void WhileBlockStruct(Graph& graph,
         auto* new_node = graph.MakeNode<LoopBlock>(nn->name, bb);
         node_map[n] = new_node;
         new_node->CopyFrom(*nn);
+        // The header's own declarations are for what outlives it: before the loop,
+        // not in its body, and DAD never writes those of a tested-first one.
+        if (bb) std::swap(new_node->var_to_declare, bb->var_to_declare);
 
         const bool entry = (n == graph.entry);
         // dexllm#134: see Graph::rewire_preds.
@@ -600,7 +609,7 @@ void WhileBlockStruct(Graph& graph,
         graph.remove_node(n);
         // The LoopBlock wraps `n` as its cond_node; the Writer emits the do-while
         // / endless BODY via visit_node(loop.cond) (== n) and follows n's OWN
-        // successors (EmitStatement → graph.sucs(n)). DAD relies on remove_node
+        // successors (PlanStatement → graph.sucs(n)). DAD relies on remove_node
         // leaving those stale edges intact; our remove_node erases them (the
         // ShortCircuit hang fix), which truncates the loop body at the header's
         // own ins and leaves body-local vars undeclared (e.g. `} while (int v3 >=
@@ -674,6 +683,48 @@ bool IsNestedHandler(const Graph& graph, NodeBase* handler,
     return false;
 }
 }  // namespace
+
+// Beyond-DAD: puts a try's clauses in the order the VM tries the handlers. DAD
+// lists them as its dict met them, which is no order the bytecode gives.
+void SortClauses(const Graph& graph, std::vector<NodeBase*>& clauses) {
+    const size_t count = clauses.size();
+    std::unordered_map<NodeBase*, size_t> of;
+    for (size_t i = 0; i < count; ++i)
+        if (auto* c = dynamic_cast<CatchBlock*>(clauses[i])) of.emplace(c->catch_start, i);
+    // before[b][a]: some block tries clause `a` before clause `b`.
+    std::vector<std::vector<bool>> before(count, std::vector<bool>(count, false));
+    std::set<std::vector<size_t>> lists;
+    for (NodeBase* n : graph.nodes) {
+        auto ce = graph.catch_edges.find(n);
+        if (ce == graph.catch_edges.end()) continue;
+        std::vector<size_t> l;
+        for (NodeBase* h : ce->second)
+            if (auto it = of.find(h); it != of.end()) l.push_back(it->second);
+        if (!lists.insert(l).second) continue;
+        for (size_t b = 1; b < l.size(); ++b)
+            for (size_t a = 0; a < b; ++a) before[l[b]][l[a]] = true;
+    }
+    std::vector<size_t> waits(count, 0);
+    for (size_t b = 0; b < count; ++b) {
+        before[b][b] = false;
+        waits[b] = static_cast<size_t>(std::count(before[b].begin(), before[b].end(), true));
+    }
+    // Two blocks may list the same handlers differently, so this is not a
+    // strict order: take each time the first clause nothing left goes before,
+    // or just the first.
+    std::vector<size_t> left(count);
+    std::iota(left.begin(), left.end(), size_t{0});
+    std::vector<NodeBase*> sorted;
+    while (!left.empty()) {
+        auto next = std::find_if(left.begin(), left.end(), [&](size_t c) { return !waits[c]; });
+        if (next == left.end()) next = left.begin();
+        const size_t taken = *next;
+        left.erase(next);
+        sorted.push_back(clauses[taken]);
+        for (size_t b : left) waits[b] -= before[b][taken];
+    }
+    clauses = std::move(sorted);
+}
 
 void CatchStruct(Graph& graph,
                  const std::unordered_map<NodeBase*, NodeBase*>& idoms) {
@@ -760,6 +811,8 @@ void CatchStruct(Graph& graph,
         }
         try_node->add_catch_node(catch_raw);
     }
+    for (NodeBase* n : graph.nodes)
+        if (auto* tb = dynamic_cast<TryBlock*>(n)) SortClauses(graph, tb->catch_nodes);
     for (NodeBase* n : graph.nodes) {
         n->UpdateAttributeWith(node_map);
     }

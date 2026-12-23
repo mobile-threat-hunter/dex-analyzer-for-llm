@@ -27,7 +27,7 @@
 #include "basic_blocks.h"
 #include "graph.h"
 #include "instruction.h"
-#include "jump_scopes.h"
+#include "region.h"
 #include "method_snapshot.h"
 #include "node.h"
 
@@ -124,20 +124,11 @@ public:
     }
 
 private:
-    // ── node-level visitors (DAD dast.py:120-330) ───────────────────────────
-    void visit_node(NodeBase* node);
-    void visit_loop_node(LoopBlock* loop);
-    void visit_cond_node(CondBlock* cond);
-    void visit_switch_node(SwitchBlock* sw);
-    void visit_statement_node(StatementBlock* stmt);
-    void visit_try_node(TryBlock* tb);
-    void visit_return_node(ReturnBlock* ret);
-    void visit_throw_node(ThrowBlock* thr);
+    // ── region-level visitors (DAD dast.py:120-330) ─────────────────────────
+    void visit_region(const Region& r);
+    AstValue visit_catch(const CatchBlock* cb);
 
-    // ── condition helpers (DAD dast.py:101-118) ─────────────────────────────
-    AstValue visit_condition(Condition& cond);          // _visit_condition
-    AstValue get_cond_block(CondBlock* node);            // get_cond(node)
-    AstValue get_cond_operand(Condition::Operand* op);   // get_cond(cond.condN)
+    AstValue visit_test(const Test& t);  // _visit_condition / get_cond
 
     // ── statement / expression (DAD dast.py:332-593) ────────────────────────
     void visit_ins(const IRFormPtr& op);
@@ -167,9 +158,6 @@ private:
     // stmts + condition/loop/switch headers). Plain add() still increments the
     // shared counter so indices stay aligned for offset-less nodes.
     void add_off(AstValue v, uint32_t off);
-    // D-3 — representative dex offset for a condition/loop/switch header IR.
-    // Mirrors get_cond_block's short-circuit/loop dispatch.
-    uint32_t CondReprOff(CondBlock* node);
     template <class F> AstValue scope(F&& body);  // with self as scope: ...
 
     // var_map lookup helper: op.var_map[key] → IRForm* (null if missing).
@@ -178,36 +166,7 @@ private:
     // ── State (DAD dast.py:30-40) ───────────────────────────────────────────
     const MethodSnapshot* snap_;
     const Graph* graph_;
-    // dexllm#122 — ScopeEscapingDefs' per-method index, built at the first try.
-    std::shared_ptr<const struct ScopeIndex> scope_index_;
-    const struct ScopeIndex* ScopeIndexFor();
-    int depth_ = 0;  // visit_node recursion depth (stack-overflow guard)
     std::vector<AstValue> context_;
-    std::vector<NodeBase*> loop_follow_{nullptr};
-    std::vector<NodeBase*> if_follow_{nullptr};
-    std::vector<NodeBase*> switch_follow_{nullptr};
-    std::vector<NodeBase*> latch_node_{nullptr};
-    std::vector<NodeBase*> try_follow_{nullptr};
-    // Beyond-DAD (dexllm#138): the Writer's loop_head_ / loop_tail_, same rule.
-    std::vector<NodeBase*> loop_head_{nullptr};
-    bool loop_tail_ = false;
-    std::unordered_set<NodeBase*> written_latches_;  // see Writer
-    size_t case_loop_depth_ = static_cast<size_t>(-1);  // see Writer
-    bool FallsToNextCase(NodeBase* n) const;
-    bool FollowEndsBody(NodeBase* follow) const {  // see Writer::FollowEndsBody
-        if (!follow || follow == loop_follow_.back() || follow == loop_head_.back())
-            return true;
-        auto* fn = dynamic_cast<Node*>(follow);
-        return fn && !fn->type.is_return() && visited_nodes_.count(follow);
-    }
-    bool IsContinue(NodeBase* node) const {  // see Writer::IsContinue
-        if (!node || !visited_nodes_.count(node)) return false;
-        return (node == loop_head_.back() && !loop_tail_) || jumps_.IsOuterHead(node);
-    }
-    JumpScopes jumps_;  // dexllm#139 / dexllm#141: see Writer
-    std::unordered_set<NodeBase*> visited_nodes_;
-    NodeBase* next_case_ = nullptr;
-    bool need_break_ = true;
     bool constructor_ = false;
 
     // D-3 — AST pc_map harvest state.

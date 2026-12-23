@@ -16,7 +16,7 @@ Adds capabilities that upstream DexKit doesn't expose, oriented for **security a
 > with its exact return type and a real example output. This page is the
 > task-oriented walkthrough.
 
-**`L` = capability level** — a numbered grouping of analysis capabilities, not a strict abstraction hierarchy: `L7` (the find/match engine) is the bottom-layer search primitive that `L1`–`L4` build on, and `L5`/`L6` are the smali/Java decompile paths. All of L1–L7 below are operational. The decompiler is a strict function-by-function port of androguard's DAD (`decompiler/*.py`: graph → dataflow → control_flow → writer/dast); see [CLAUDE.md](../CLAUDE.md#development-policy--dad-as-reference-correctness-first-relaxed-2026-07-04) for the port roadmap.
+**`L` = capability level** — a numbered grouping of analysis capabilities, not a strict abstraction hierarchy: `L7` (the find/match engine) is the bottom-layer search primitive that `L1`–`L4` build on, and `L5`/`L6` are the smali/Java decompile paths. All of L1–L7 below are operational. The decompiler is a strict function-by-function port of androguard's DAD (`decompiler/*.py`: graph → dataflow → control_flow → writer/dast), plus a check of every statement layout against the method's control flow and a second structurer for the ones DAD's walk gets wrong; see [CLAUDE.md](../CLAUDE.md#development-policy--dad-as-reference-correctness-first-relaxed-2026-07-04) for the port roadmap.
 
 ## Install
 
@@ -648,7 +648,7 @@ print(pc["source"], pc["pc_map"])   # pc_map: [(line_1based, byte_off), …], he
 API surface: `decompile_method` / `decompile_method_with_pc_map` / `decompile_class` / `decompile_method_ast` / `render_method_smali`, plus cache control
 (`clear_decompiler_cache`, `decompiler_cache_size`, `set_decompiler_cache_capacity`). External / native / abstract methods return `""` (graceful — androguard crashes on these).
 
-The decompiler is a strict, function-by-function port of androguard's `decompiler/*.py` (graph → dataflow → control_flow → writer/dast) under `dad_cpp/`, validated by 25 DAD parity suites (`ninja parity_tests && ctest`) and an end-to-end diff vs androguard. A few spec-correctness divergences are intentional (valid `null`/`true`/`false` where androguard leaks `None`/`True`/`False`; IEEE754 floats) — see [CLAUDE.md](../CLAUDE.md) "Upstream DAD bug fixes".
+The decompiler is a strict, function-by-function port of androguard's `decompiler/*.py` (graph → dataflow → control_flow → writer/dast) under `dad_cpp/`, plus `region` / `flow` / `restructure`, which check each statement layout against the control flow and rebuild the ones that disagree. It is validated by 25 DAD parity suites (`ninja parity_tests && ctest`) and an end-to-end diff vs androguard. A few spec-correctness divergences are intentional (valid `null`/`true`/`false` where androguard leaks `None`/`True`/`False`; IEEE754 floats) — see [CLAUDE.md](../CLAUDE.md) "Upstream DAD bug fixes".
 
 ---
 
@@ -1155,7 +1155,7 @@ satisfies the contract (test doubles need no base class). Split ports —
 ```
 .
 ├── native/core_ext/   — C++ extension over upstream DexKit (find/match wrappers, ref enumeration)
-├── native/dad_cpp/    — DAD-aligned Java decompiler (complete: graph/dataflow/control_flow/writer/dast)
+├── native/dad_cpp/    — DAD-aligned Java decompiler (complete: graph/dataflow/control_flow/region/writer/dast)
 ├── native/binding/    — pybind11 module (boundary between C++ and Python)
 ├── src/dexllm/        — Python facade + descriptor helpers + capability catalog + tools/MCP/FastAPI
 └── tests/             — C++ parity suites (tests/parity, ctest) + Python pytest suite

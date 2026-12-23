@@ -28,22 +28,20 @@ FIXTURE = DATA / "handler-loop.dex"
 CORPUS = pathlib.Path(__file__).parent.parent / "test_apk" / "APK"
 
 BODIES = {
-    # the loop after the try stays on the normal path (HEAD's output: the
-    # exception path still reads E before the loop -- pre-existing)
+    # the loop is reached from both paths; only the normal one reads E
     "loopAfterTry()V": [
         "try {",
         "H.get();",
+        "if (H.E) {",
+        "return;",
+        "}",
         "} catch (java.io.IOException v0_1) {",
         "H.log(v0_1);",
         "}",
-        "if (!H.E) {",
         "while (H.D) {",
         "H.x();",
         "}",
         "return;",
-        "} else {",
-        "return;",
-        "}",
     ],
     "loopInHandler()V": [
         "try {",

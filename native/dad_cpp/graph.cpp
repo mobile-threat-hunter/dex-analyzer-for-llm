@@ -107,7 +107,7 @@ void Graph::add_edge(NodeBase* e1, NodeBase* e2) {
 }
 
 // DAD: graph.py:81 add_catch_edge.
-void Graph::add_catch_edge(NodeBase* e1, NodeBase* e2) {
+void Graph::add_catch_edge(NodeBase* e1, NodeBase* e2, NodeBase* replaced) {
     // DAD: active_type = e1.catch_type or e2.catch_type
     //      e1.set_catch_type(active_type); e2.set_catch_type(active_type)
     auto* b1 = dynamic_cast<BasicBlock*>(e1);
@@ -120,7 +120,8 @@ void Graph::add_catch_edge(NodeBase* e1, NodeBase* e2) {
     }
     auto& lsucs = catch_edges[e1];
     if (std::find(lsucs.begin(), lsucs.end(), e2) == lsucs.end()) {
-        lsucs.push_back(e2);
+        lsucs.insert(replaced ? std::find(lsucs.begin(), lsucs.end(), replaced) : lsucs.end(),
+                     e2);
     }
     auto& lpreds = reverse_catch_edges[e2];
     if (std::find(lpreds.begin(), lpreds.end(), e1) == lpreds.end()) {
@@ -304,6 +305,12 @@ NodeBase* SnapshotMapGet(
 }
 }  // namespace
 
+static bool HandledBy(const Graph& graph, NodeBase* node, NodeBase* handler) {
+    const auto it = graph.catch_edges.find(node);
+    return it != graph.catch_edges.end() &&
+           std::find(it->second.begin(), it->second.end(), handler) != it->second.end();
+}
+
 void SplitIfNodes(Graph& graph) {
     std::unordered_map<NodeBase*, NodeBase*> node_map;
     for (NodeBase* n : graph.nodes) node_map[n] = n;
@@ -342,6 +349,7 @@ void SplitIfNodes(Graph& graph) {
         pre_node->type.set_is_stmt(true);
         cond_node->true_branch = cb->true_branch;
         cond_node->false_branch = cb->false_branch;
+        cond_node->split_from = pre_node;
 
         for (NodeBase* pred : graph.all_preds(node)) {
             NodeBase* pred_node = SnapshotMapGet(node_map, pred);
@@ -349,10 +357,13 @@ void SplitIfNodes(Graph& graph) {
             const bool node_in_sucs =
                 std::find(pred_sucs.begin(), pred_sucs.end(), node) !=
                 pred_sucs.end();
-            if (!node_in_sucs) {
-                graph.add_catch_edge(pred_node, pre_node);
-                continue;
-            }
+            // Beyond-DAD: a block may both fall into `node` and be handled by
+            // it (an empty clause whose try is followed by an `if`); DAD keeps
+            // the first and loses the `try`. A block that handles itself:
+            // below, in its place in the list.
+            if (pred != node && HandledBy(graph, pred, node))
+                graph.add_catch_edge(pred_node, pre_node, node);
+            if (!node_in_sucs) continue;
             if (pred == node) pred_node = cond_node;
             auto* pred_cb = dynamic_cast<CondBlock*>(pred);
             if (pred_cb && pred_cb->type.is_cond()) {
@@ -388,6 +399,25 @@ void SplitIfNodes(Graph& graph) {
 // =============================================================================
 // Simplify — DAD graph.py:291
 // =============================================================================
+namespace {
+// Whether a handler and the handler it jumps to can become one clause: each
+// block one covers the other covers too, and the VM tries nothing in between.
+bool SameClause(const Graph& graph, NodeBase* a, NodeBase* b) {
+    const auto pa = graph.reverse_catch_edges.find(a);
+    const auto pb = graph.reverse_catch_edges.find(b);
+    if (pa == graph.reverse_catch_edges.end() || pa->second.empty() ||
+        pb == graph.reverse_catch_edges.end() || pb->second.empty())
+        return true;
+    return pa->second.size() == pb->second.size() &&
+           std::all_of(pa->second.begin(), pa->second.end(), [&](NodeBase* pred) {
+               const auto& tried = graph.catch_edges.at(pred);
+               const auto ia = std::find(tried.begin(), tried.end(), a);
+               const auto ib = std::find(tried.begin(), tried.end(), b);
+               return ib != tried.end() && (ia + 1 == ib || ib + 1 == ia);
+           });
+}
+}  // namespace
+
 void Simplify(Graph& graph) {
     bool redo = true;
     while (redo) {
@@ -418,6 +448,7 @@ void Simplify(Graph& graph) {
                     }
                     if (any_switch) continue;
                     if (node == suc) continue;
+                    if (!SameClause(graph, node, suc)) continue;
                     node_map[node] = suc;
                     // dexllm#132: whether suc was ALREADY a catch target, of
                     // another handler whose type list it must keep.
@@ -430,18 +461,20 @@ void Simplify(Graph& graph) {
                         const bool node_in_pred_sucs =
                             std::find(pred_sucs.begin(), pred_sucs.end(),
                                       node) != pred_sucs.end();
-                        if (!node_in_pred_sucs) {
-                            graph.add_catch_edge(pred, suc);
+                        if (HandledBy(graph, pred, node)) {
+                            graph.add_catch_edge(pred, suc, node);
                             // dexllm#132: an empty handler block (a bare
                             // `goto`) is replaced by its successor as the
                             // catch target; its type list moves with it. A
                             // successor that is already another handler's
                             // block now catches both lists; one whose list is
-                            // empty is a catch-all and stays one.
+                            // empty is a catch-all and stays one. A list on
+                            // one that is no handler is a dead range's.
                             auto* sbb = dynamic_cast<BasicBlock*>(suc);
                             if (sbb && !suc_was_handler) {
-                                if (sbb->catch_alternatives.empty())
-                                    sbb->catch_alternatives = bb->catch_alternatives;
+                                sbb->catch_alternatives = bb->catch_alternatives;
+                            } else if (sbb && bb->catch_alternatives.empty()) {
+                                sbb->catch_alternatives.clear();
                             } else if (sbb && !sbb->catch_alternatives.empty()) {
                                 for (const auto& t : bb->catch_alternatives)
                                     if (std::find(sbb->catch_alternatives.begin(),
@@ -449,9 +482,8 @@ void Simplify(Graph& graph) {
                                         sbb->catch_alternatives.end())
                                         sbb->catch_alternatives.push_back(t);
                             }
-                            continue;
                         }
-                        graph.add_edge(pred, suc);
+                        if (node_in_pred_sucs) graph.add_edge(pred, suc);
                     }
                     redo = true;
                     if (node == graph.entry) graph.entry = suc;
@@ -664,11 +696,8 @@ std::unique_ptr<Graph> Construct(const MethodSnapshot& snap,
     // multi-catch, and the catch VARIABLE takes their join, Throwable -- the
     // join dexllm#130 already gives two handlers merged into one register. A
     // catch-all among them makes the handler catch everything, so it is a
-    // plain Throwable clause. The list is the UNION over every try item that
-    // reaches the block: on the bundled corpus and every committed fixture
-    // each such block is reached by one identical type list from every try
-    // item, so the union is exact there; on a crafted dex whose try items
-    // disagree it over-states what one range catches. A multi-catch whose
+    // plain Throwable clause. The snapshot gives a block one list only
+    // (SplitSharedHandlers). A multi-catch whose
     // alternatives are related by subclassing (`FileNotFoundException |
     // IOException`, crafted or from handler sharing; 0 in the corpus) is not
     // Java -- javac rejects it -- and is left as the try table says, since

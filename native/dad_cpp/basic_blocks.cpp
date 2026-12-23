@@ -280,11 +280,6 @@ void CondBlock::visit_cond(Visitor& visitor) {
     visitor.visit_ins(ins.back().get());
 }
 
-// D-3 (dexllm#1) — plain CondBlock: its single if-test ins.
-const IRForm* CondBlock::repr_ins() const {
-    return ins.empty() ? nullptr : ins.back().get();
-}
-
 std::string CondBlock::ToString() const {
     // DAD: basic_blocks.py:165 '%d-If(%s)' % (self.num, self.name)
     return FormatNumName(num, "If", name);
@@ -360,12 +355,6 @@ std::string ShortCircuitBlock::ToString() const {
     return os.str();
 }
 
-// D-3 — last ins of the compound condition (cond->get_ins concatenates arms).
-const IRForm* ShortCircuitBlock::repr_ins() const {
-    auto v = cond->get_ins();
-    return v.empty() ? nullptr : v.back().get();
-}
-
 // =============================================================================
 // LoopBlock — DAD basic_blocks.py:227
 // =============================================================================
@@ -406,7 +395,7 @@ void NegateLatchToBackEdge(LoopBlock* loop) {
     // path, or a second call here, which then returns at once -- sees the same
     // control flow. No reader today changes its output without it (measured:
     // byte-identical over the corpus); it is kept for the IR, as the pretest
-    // negation in EmitLoop keeps it.
+    // negation in PlanLoop keeps it.
     std::swap(lc->true_branch, lc->false_branch);
 }
 
@@ -417,12 +406,6 @@ void LoopBlock::visit_cond(Visitor& visitor) {
     // cond form is populated.
     if (cond) cond->visit(visitor);
     else if (cond_block) cond_block->visit_cond(visitor);
-}
-
-// D-3 — last ins of the wrapped loop condition/header.
-const IRForm* LoopBlock::repr_ins() const {
-    auto v = loop_get_ins();
-    return v.empty() ? nullptr : v.back().get();
 }
 
 std::string LoopBlock::ToString() const {
@@ -468,13 +451,13 @@ TryBlock::TryBlock(NodeBase* node)
       try_start(node) {
     // DAD: basic_blocks.py:270 `num` is a @property returning try_start.num
     // (live). C++ has no properties, and every reader uses the inherited `num`
-    // FIELD via `->num` (EmitIf's backward-jump heuristic, IfStruct, post_order).
+    // FIELD via `->num` (PlanIf's backward-jump heuristic, IfStruct, post_order).
     // Mirror the property's value by copying try_start's num here. CatchStruct
     // (the only TryBlock creator) runs after compute_rpo/number_ins and is the
     // last structuring pass, so try_start->num is final at this point — the
     // static copy equals DAD's live value at every subsequent read.
     //
-    // Without this the inherited field stayed 0, so EmitIf's
+    // Without this the inherited field stayed 0, so PlanIf's
     // `cond.num > cond.true.num` backward-jump test misfired whenever an if's
     // true-branch was a TryBlock (num 0 < any cond.num) — it spuriously negated
     // the condition, emptied the body, and dropped the try/catch (Kotlin

@@ -129,8 +129,14 @@ fixture with a live, non-`Object`, non-void polymorphic result". This file has
 exactly that shape (`(Ljava/lang/Object;)Ljava/lang/Class;` followed by
 `move-result-object`), and it still does not kill the mutant: `RegisterPropagation`
 inlines the result straight into a `StringBuilder.append(Object)` argument, so the
-type never reaches a declaration and both return types render identically. The gap
-stands.
+type never reaches a declaration and both return types render identically.
+`polymorphic-result.dex` closes it.
+
+`polymorphic-result.dex` (md5 `2657fb522a270bfa05b102b31330f8fa`) is assembled from the
+committed `polymorphic-result.smali` with smali (the copy bundled in jadx 1.5.3,
+API level 26). One method: an `invokeExact` whose call site returns `int`, read
+twice, so the result stays in a local and its declared type is observable. It is
+part of this project and carries this project's licence.
 
 `permissive-tls.dex` is here because the gitignored corpus carries **0** classes
 implementing `javax.net.ssl.HostnameVerifier` — dexllm#53's whole subject — so the
@@ -654,3 +660,93 @@ reduction stopped at a body that still carries unrelated nesting; smaller
 bodies lose the shape.
 
 All three are part of this project and carry this project's licence.
+
+---
+
+`regions.dex` (md5 `5747664829abc4fd2829222a86ed8ca7`) was written for
+dexllm#99, #114, #116 and #142-#146 and assembled from `regions.smali` with smali
+(the copy bundled in jadx 1.5.3), API level 26. Fifty-one methods, each a
+control-flow shape one walk over the graph cannot nest: a `case` reached from
+inside the previous one, a handler that is (or loops back into) a loop, code
+two handlers or a handler and a branch share, statements on the wrong side of
+a try range's end, an exception a second handler keeps, a value a handler sees
+from before the instruction that threw (`handlerSeesOld`, `handlerSeesEach`), a
+handler list with a clause that can never run (`deadClauses`), a try whose
+handler goes back to it from the method's first instruction (`retryAtEntry`), a
+handler its own range covers (`handlerOfItself`), one whose Errors another
+clause gets first (`ownErrorsElsewhere`), a test that decides nothing but
+whose call must still run (`testForItsCall`), a try that throws nothing, whose
+handler and the code it goes back to follow each other in a circle
+(`handlerNeverRuns`), clauses whose order shows (`clausePast`,
+`emptyClauseFirst`), a value a loop leaves (`valueOfLoop`) and a `try` inside
+another whose clause raises nothing (`quietInner`). Seven are lists of handlers: a block that falls into its own handler (`handlerIsNext`,
+`emptyHandlerIsNext`), a catch-all that only goes to a typed handler
+(`catchAllIntoTyped`), one handler twice in a list or in two lists of different
+types (`handlerTwiceInAList`, `handlerOfTwoTypes`, `bareHandlerOfTwoTypes`,
+`handlerOfOneAndTwo`, `throwableAndAll`) and a handler that is its own, second in
+its list (`ownHandlerSecond`). In the last five, a try no code comes to names the
+handler of a live one (`deadTryThenAll`, `deadTryThenTyped`), one register holds the
+exceptions of two clauses, one inside the other (`keptAcrossClauses`,
+`keptAcrossMultiCatch`), and a call is made before a write that only its handler
+reads (`throwsBeforeTheWrite`). `clauseLoopsInItself` has a clause that belongs in
+the handler it goes back into, and in `caseIsTheHandler` a `case` goes to the
+handler. `twoEntries` and `caughtNowhere` are irreducible -- a loop entered at two
+places -- and have no structured form; they pin that such a body keeps the plan
+it had, and is marked.
+
+Every method is made only of `R.m(n)` / `R.f = n` marks and `R.t()` / `R.n()`
+decisions; the store is the mark no handler in the file can see throw.
+`tests/test_regions.py` runs the smali and the rendered Java on the same inputs
+and compares the marks and the outcome. `LR;` is not in the dex: it is the
+vocabulary, not code under test.
+
+The fixture is part of this project and carries this project's licence.
+
+`long-methods.dex` (md5 `dddab7d65fac6a120458cafd2abcfe48`) is assembled the same
+way from what `python long-methods.py` prints: 1,500 `if`s, and 1,500 `try`s, one
+after another, and 600 `try`s of different types that share one long handler
+(`shared`). Read by the same tests.
+
+`layouts.dex` (md5 `90ab52a1657f513c15f0ee55ff15c51e`) is `layouts.smali`, assembled the same
+way: a test folded from two, a `try` below the test it does not cover, dx's
+synchronized getter, and values that cannot throw written inside the `try` that uses
+them (`intoTry`, `stringIntoTry`). DAD's layout fits each, so each must keep it. Six
+more each pin one rule: a division nothing reads, in a try that sees it throw
+(`quotientUnread`), a `throw` inside the range of its own handler
+(`throwsToItself`), a loop whose test no code comes to (`neverAgain`), a clause
+that goes on in the handler it is in (`clauseGoesOn`), a handler nothing comes to
+(`loopRaisesNothing`) and one whose block has an array and a `switch`, copied per
+caught type (`handlerInATail`; the test moves its address into the instruction
+before it). Read by the same tests.
+
+---
+
+`param-copies.dex` (md5 `eddd8f16071158478a220ffde3ce0c66`) is `param-copies.smali`,
+assembled with `smali a -a 26`: parameters swapped or kept through a copy, in a
+branch, a loop and a handler, one copied through a cast, one never written again
+(which needs no copy), a string loaded in a `try` and used on both sides of its
+end, and an exception its handler keeps in the parameter's register. Read by `tests/test_param_copies.py`.
+
+`throw-in-try.dex` (md5 `6b110414eb0b2d5d7ada5f7412e4e757`) is `throw-in-try.java`
+(copied to `ThrowInTry.java`) compiled with `javac --release 8 -g:none` and
+`d8 --release --min-api 26` (build-tools 36.0.0). Each method puts one expression
+that throws without being a call in a try and uses the value after it (`unused`
+never does); `before` computes it ahead of the try, `unseen` has a clause that
+cannot see it, `foreign` one for another package's `Error`, which a class
+initializer can throw, `shared` casts a value it uses both ahead of the try and in
+it, and `own` reads a field of `this`, which throws nothing. `castFirst`, `divFirst`
+and `divSecond` put a call next to a cast or a division, and `last` makes one in a
+loop whose last value it returns: none may change places. `divTwice` keeps a
+quotient as a statement, with a call ahead of it.
+Read by `tests/test_throw_in_try.py`.
+
+`synchronized-in-try.dex` (md5 `cdafe1babbb6389c5988f224d07a8603`) is
+`synchronized-in-try.java` (copied to `SynchronizedInTry.java`), compiled the same
+way: monitors one inside another, in a try whose clause sees what is thrown there.
+`throwing-opcodes.dex` (md5 `2f88b5ab5f050243095b882f9e8a2d54`) is
+`throwing-opcodes.smali`, assembled with `smali a -a 26`: one method per opcode
+slicer's table says can throw, alone in a try. The invokes, the `-quick` opcodes
+and the four neither emitter writes (`monitor-enter`/`-exit`, `const-method-handle`,
+`const-method-type`) are left out. Read by `tests/test_throw_in_try.py`.
+
+The fixture is part of this project and carries this project's licence.
