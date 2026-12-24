@@ -194,6 +194,9 @@ std::string Decompiler::RunPipelineRaw(
         dv.SetIsAssignable([this](std::string_view sub, std::string_view super) {
             return source_.IsAssignable(sub, super);
         });
+        dv.SetDirectSupertypes([this](std::string_view desc) {
+            return source_.DirectSupertypes(desc);
+        });
         dv.SetIsStableFinalField([this](std::string_view cls, std::string_view name,
                                   std::string_view type) {
             return source_.IsStableFinalField(cls, name, type);
@@ -404,6 +407,9 @@ Decompiler::DecompileMethodAst(std::string_view descriptor, bool include_source)
         DvMethod dv(snap);
         dv.SetIsAssignable([this](std::string_view sub, std::string_view super) {
             return source_.IsAssignable(sub, super);
+        });
+        dv.SetDirectSupertypes([this](std::string_view desc) {
+            return source_.DirectSupertypes(desc);
         });
         dv.SetIsStableFinalField([this](std::string_view cls, std::string_view name,
                                   std::string_view type) {

@@ -83,6 +83,7 @@ add_library(dexkit_dad STATIC
     native/dad_cpp/instruction.cpp
     native/dad_cpp/opcode_ins.cpp
     native/dad_cpp/dataflow.cpp
+    native/dad_cpp/reference_types.cpp
     native/dad_cpp/control_flow.cpp
     native/dad_cpp/region.cpp
     native/dad_cpp/flow.cpp

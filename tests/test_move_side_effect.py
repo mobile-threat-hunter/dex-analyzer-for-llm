@@ -69,7 +69,7 @@ EXPECTED = {
     # the use's block is a one-block loop that redefines the copy's source after
     # the use: from the second iteration the source holds "x", so the copy stays
     "loopCopy(Z)V": [
-        "String v1 = D.make();",
+        "Object v1 = D.make();",
         "Object v0 = v1;",
         "D.make();",
         "do {",
@@ -81,7 +81,7 @@ EXPECTED = {
     ],
     # the same with no call between: DAD itself propagated this one (wrongly)
     "loopNoCall(Z)V": [
-        "String v1 = D.make();",
+        "Object v1 = D.make();",
         "Object v0 = v1;",
         "do {",
         "D.use(v0);",
@@ -137,7 +137,7 @@ EXPECTED = {
     ],
     # the redefinition is the LAST instruction of the use's block (it ends in a goto)
     "loopGoto(Z)V": [
-        "String v1 = D.make();",
+        "Object v1 = D.make();",
         "Object v0 = v1;",
         "while (p2) {",
         "D.use(v0);",

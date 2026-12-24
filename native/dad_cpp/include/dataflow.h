@@ -257,7 +257,7 @@ void FixInitResultTypes(
 //
 // Fix (validate-then-mutate — atomic): (1) allocate a fresh local `vX` typed as
 // the method's RETURN type, (2) rewrite every graph reference to the receiver →
-// `vX`, (3) inject `vX = this` at the entry block head. The sole remaining `this`
+// `vX`, (3) inject `vX = this` ahead of the entry block. The sole remaining `this`
 // is the entry copy's rhs → `<Ret> vX = this; … vX = …; return vX;` (valid). Runs
 // AFTER SplitVariables (so a surviving `this =` LHS is exactly the unsplit-reuse
 // case — a split reuse was already renamed to `vN`) and BEFORE the chain
@@ -270,11 +270,11 @@ void FixInitResultTypes(
 // consistent reference anchor is required (two differing sinks → bail). The pass
 // fires only when it can PROVE the injected `<anchor> vX = this` up-cast is valid,
 // i.e. cls_name <: anchor, via EITHER (a) the injected `is_assignable` class-
-// hierarchy oracle (cls's superclass/interface chain — handles a subtype up-cast
+// hierarchy oracle (the loaded dexes and the SDK table — handles a subtype up-cast
 // like `List vX = this` where cls implements List), OR (b) the entry `this`
 // REACHES an anchor sink through a reassignment-free CFG path (the verifier then
-// proves cls_name <: anchor, covering framework-transitive chains the dex-only
-// oracle cannot see). Every reassignment must likewise be `is_assignable` to the
+// proves cls_name <: anchor, covering a chain through a class neither the dexes nor
+// the table has). Every reassignment must likewise be `is_assignable` to the
 // anchor (subtype ok) or the narrow-integer constant 0 (null). A non-reference
 // sink, a sink conflict, an unprovable up-cast, a genuine primitive (`this = 5`),
 // or a void-invoke artifact all bail, leaving DAD's (invalid but no-worse)
@@ -288,6 +288,30 @@ bool MaterializeReusedThis(Graph& graph,
                            const std::function<bool(std::string_view,
                                                     std::string_view)>&
                                is_assignable);
+
+// Beyond-DAD: the types SplitVariables cannot read off the definitions.
+// A parameter has its declared type, whatever its register is written with later.
+// A version that only COPIES has the kind its `move` opcodes say: a primitive, and
+// a wide one or not. SplitVariables trusts no primitive read off a copied register,
+// which other values share, so such a version keeps the register's last type and
+// may declare a `move-wide` destination `int`. It takes the type of what it copies.
+void TypeParamsAndCopies(
+    Graph& graph, const std::unordered_map<int, IRFormPtr>& lvars,
+    const std::unordered_map<std::string, std::string>& declared_params);
+
+// Beyond-DAD: gives each `(register, type)` parameter a local of that type, which
+// starts as a copy of it and takes its place in the whole body.
+void MaterializeParams(Graph& graph, std::unordered_map<int, IRFormPtr>& lvars,
+                       std::vector<std::pair<int, std::string>> wide);
+
+// Beyond-DAD: a register that holds a `boolean`, `byte`, `short` or `char`
+// parameter is given a wider int where the two merge (`x = flag ? 1 : n` with `x`
+// in the register of `flag`). The parameter's declared type cannot hold that, so
+// the merged value becomes an `int` local that starts as a copy of the parameter.
+// Returns true when it changed the graph (the caller recomputes the chains).
+bool MaterializeNarrowParams(
+    Graph& graph, std::unordered_map<int, IRFormPtr>& lvars,
+    const std::unordered_map<std::string, std::string>& declared_params);
 
 // DAD: dataflow.py:323 DummyNode — placeholder Node with empty loc-with-ins.
 class DummyNode : public Node {
@@ -376,6 +400,15 @@ void PlaceDeclarations(Graph& graph,
 // Runs after Construct and before BuildDefUse; returns true iff it reordered
 // anything (the caller then renumbers the graph).
 bool HoistUninitializedCopies(Graph& graph);
+
+// Beyond-DAD (dexllm#101): the type of every bitwise node, from its FINAL
+// operands. DAD types the node by its opcode (`I`) and the narrow-integral
+// dataflow stamps `Z` on the ones a boolean version is defined by, but
+// RegisterPropagation then folds expressions into each other. Java's `&` / `|`
+// / `^` is boolean exactly when both operands are, a 0/1 constant beside a
+// boolean being one; `BoolConversionAt` needs that type to know which side of
+// the node a conversion belongs on. Runs after RegisterPropagation.
+void TypeBitwiseNodes(Graph& graph);
 
 // Beyond-DAD (dexllm#122): the locals a `try` statement must declare BEFORE
 // itself. Java scopes a local to the block it is declared in and the emitters

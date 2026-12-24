@@ -41,10 +41,10 @@ IRFormPtr AssignConst(std::string_view dest_reg, IRFormPtr cst, Vmap& vmap) {
 // DAD: opcode_ins.py:102 assign_cmp.
 IRFormPtr AssignCmp(std::string_view val_a, std::string_view val_b,
                     std::string_view val_c, std::string_view cmp_type,
-                    Vmap& vmap) {
+                    Vmap& vmap, std::string_view op) {
     auto regs = GetVariables(vmap, {val_a, val_b, val_c});
     auto exp = std::make_shared<BinaryCompExpression>(
-        Op::CMP, regs[1], regs[2], cmp_type);
+        op, regs[1], regs[2], cmp_type);
     return std::make_shared<AssignExpression>(regs[0], std::move(exp));
 }
 
@@ -396,11 +396,11 @@ IRFormPtr SPutImpl(std::string_view aa, std::string_view klass,
 IRFormPtr CmplFloat (std::string_view aa, std::string_view bb,
                      std::string_view cc, Vmap& v) { return AssignCmp(aa, bb, cc, "F", v); }
 IRFormPtr CmpgFloat (std::string_view aa, std::string_view bb,
-                     std::string_view cc, Vmap& v) { return AssignCmp(aa, bb, cc, "F", v); }
+                     std::string_view cc, Vmap& v) { return AssignCmp(aa, bb, cc, "F", v, Op::CMPG); }
 IRFormPtr CmplDouble(std::string_view aa, std::string_view bb,
                      std::string_view cc, Vmap& v) { return AssignCmp(aa, bb, cc, "D", v); }
 IRFormPtr CmpgDouble(std::string_view aa, std::string_view bb,
-                     std::string_view cc, Vmap& v) { return AssignCmp(aa, bb, cc, "D", v); }
+                     std::string_view cc, Vmap& v) { return AssignCmp(aa, bb, cc, "D", v, Op::CMPG); }
 IRFormPtr CmpLong   (std::string_view aa, std::string_view bb,
                      std::string_view cc, Vmap& v) { return AssignCmp(aa, bb, cc, "J", v); }
 
@@ -621,7 +621,9 @@ IRFormPtr InvokeDirect(const MethodRef& m,
     IRFormPtr returned;
     if (m.ret_type == "V") {
         // DAD: isinstance(base, ThisParam) → None else returned=base+set_to(base).
-        if (std::dynamic_pointer_cast<ThisParam>(base)) {
+        // Beyond-DAD: only a constructor makes its receiver. DAD takes any void
+        // call for one, so `x.priv()` read as `x = x.priv()`.
+        if (m.name != "<init>" || std::dynamic_pointer_cast<ThisParam>(base)) {
             returned = nullptr;
         } else {
             returned = base;
@@ -732,10 +734,11 @@ IRFormPtr InvokeDirectRange(const MethodRef& m,
     // void `this.privateMethod()` must not assign to the receiver). Match the
     // non-range handler: for void, null when base is a ThisParam, else keep
     // `returned = base` + `ret.set_to` (the `newObj = new X()` constructor
-    // pattern). Fixes text AND AST at the IR builder.
+    // pattern). Fixes text AND AST at the IR builder. Only for a constructor, as
+    // there.
     IRFormPtr returned;
     if (m.ret_type == "V") {
-        if (std::dynamic_pointer_cast<ThisParam>(base)) {
+        if (m.name != "<init>" || std::dynamic_pointer_cast<ThisParam>(base)) {
             returned = nullptr;
         } else {
             returned = base;
@@ -843,8 +846,9 @@ IRFormPtr OrInt  (std::string_view aa, std::string_view bb, std::string_view cc,
 IRFormPtr XorInt (std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::XOR_,   "I", v); }
 IRFormPtr ShlInt (std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::INTSHL, "I", v); }
 IRFormPtr ShrInt (std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::INTSHR, "I", v); }
-// DAD QUIRK: ushrint uses INTSHR (same as shrint) — not a separate operator.
-IRFormPtr UShrInt(std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::INTSHR, "I", v); }
+// Beyond-DAD: DAD writes an unsigned shift as `>>`, which is another value for
+// every negative operand.
+IRFormPtr UShrInt(std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::INTUSHR, "I", v); }
 IRFormPtr AddLong (std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::ADD,     "J", v); }
 IRFormPtr SubLong (std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::SUB,     "J", v); }
 IRFormPtr MulLong (std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::MUL,     "J", v); }
@@ -855,7 +859,7 @@ IRFormPtr OrLong  (std::string_view aa, std::string_view bb, std::string_view cc
 IRFormPtr XorLong (std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::XOR_,    "J", v); }
 IRFormPtr ShlLong (std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::LONGSHL, "J", v); }
 IRFormPtr ShrLong (std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::LONGSHR, "J", v); }
-IRFormPtr UShrLong(std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::LONGSHR, "J", v); }
+IRFormPtr UShrLong(std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::LONGUSHR, "J", v); }
 
 // DAD: opcode_ins.py:1408-1464 float/double arithmetic 3-addr.
 IRFormPtr AddFloat (std::string_view aa, std::string_view bb, std::string_view cc, Vmap& v) { return AssignBinaryExp(aa, bb, cc, Op::ADD, "F", v); }
@@ -880,7 +884,7 @@ IRFormPtr OrInt2Addr  (std::string_view a, std::string_view b, Vmap& v) { return
 IRFormPtr XorInt2Addr (std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::XOR_,   "I", v); }
 IRFormPtr ShlInt2Addr (std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::INTSHL, "I", v); }
 IRFormPtr ShrInt2Addr (std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::INTSHR, "I", v); }
-IRFormPtr UShrInt2Addr(std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::INTSHR, "I", v); }
+IRFormPtr UShrInt2Addr(std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::INTUSHR, "I", v); }
 IRFormPtr AddLong2Addr (std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::ADD,     "J", v); }
 IRFormPtr SubLong2Addr (std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::SUB,     "J", v); }
 IRFormPtr MulLong2Addr (std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::MUL,     "J", v); }
@@ -891,7 +895,7 @@ IRFormPtr OrLong2Addr  (std::string_view a, std::string_view b, Vmap& v) { retur
 IRFormPtr XorLong2Addr (std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::XOR_,    "J", v); }
 IRFormPtr ShlLong2Addr (std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::LONGSHL, "J", v); }
 IRFormPtr ShrLong2Addr (std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::LONGSHR, "J", v); }
-IRFormPtr UShrLong2Addr(std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::LONGSHR, "J", v); }
+IRFormPtr UShrLong2Addr(std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::LONGUSHR, "J", v); }
 IRFormPtr AddFloat2Addr (std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::ADD, "F", v); }
 IRFormPtr SubFloat2Addr (std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::SUB, "F", v); }
 IRFormPtr MulFloat2Addr (std::string_view a, std::string_view b, Vmap& v) { return AssignBinary2AddrExp(a, b, Op::MUL, "F", v); }
@@ -946,7 +950,7 @@ IRFormPtr OrIntLit8 (std::string_view aa, std::string_view bb, int64_t cc, Vmap&
 IRFormPtr XorIntLit8(std::string_view aa, std::string_view bb, int64_t cc, Vmap& v) { return AssignLit(Op::XOR_,   cc, aa, bb, v); }
 IRFormPtr ShlIntLit8(std::string_view aa, std::string_view bb, int64_t cc, Vmap& v) { return AssignLit(Op::INTSHL, cc, aa, bb, v); }
 IRFormPtr ShrIntLit8(std::string_view aa, std::string_view bb, int64_t cc, Vmap& v) { return AssignLit(Op::INTSHR, cc, aa, bb, v); }
-IRFormPtr UShrIntLit8(std::string_view aa, std::string_view bb, int64_t cc, Vmap& v) { return AssignLit(Op::INTSHR, cc, aa, bb, v); }
+IRFormPtr UShrIntLit8(std::string_view aa, std::string_view bb, int64_t cc, Vmap& v) { return AssignLit(Op::INTUSHR, cc, aa, bb, v); }
 
 // =============================================================================
 // Chunk F — INSTRUCTION_SET dispatch table.

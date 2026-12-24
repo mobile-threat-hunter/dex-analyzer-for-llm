@@ -54,6 +54,8 @@ namespace dexkit::dad {
 // DAD: opcode_ins.py:65 Op — string constants for IR operators.
 namespace Op {
 inline constexpr std::string_view CMP      = "cmp";
+// Beyond-DAD (dexllm#95): cmpg-*, which answers 1 for a NaN. cmpl-* answers -1.
+inline constexpr std::string_view CMPG     = "cmpg";
 inline constexpr std::string_view ADD      = "+";
 inline constexpr std::string_view SUB      = "-";
 inline constexpr std::string_view MUL      = "*";
@@ -72,8 +74,10 @@ inline constexpr std::string_view NEG      = "-";
 inline constexpr std::string_view NOT_     = "~";
 inline constexpr std::string_view INTSHL   = "<<";  // '(%s << ( %s & 0x1f ))'
 inline constexpr std::string_view INTSHR   = ">>";  // '(%s >> ( %s & 0x1f ))'
+inline constexpr std::string_view INTUSHR  = ">>>";
 inline constexpr std::string_view LONGSHL  = "<<";  // '(%s << ( %s & 0x3f ))'
 inline constexpr std::string_view LONGSHR  = ">>";  // '(%s >> ( %s & 0x3f ))'
+inline constexpr std::string_view LONGUSHR = ">>>";
 }  // namespace Op
 
 // vmap: per-method cache of register-id → IRForm node (initially Variable).
@@ -101,7 +105,7 @@ IRFormPtr AssignConst(std::string_view dest_reg, IRFormPtr cst, Vmap& vmap);
 // DAD: opcode_ins.py:102 assign_cmp.
 IRFormPtr AssignCmp(std::string_view val_a, std::string_view val_b,
                     std::string_view val_c, std::string_view cmp_type,
-                    Vmap& vmap);
+                    Vmap& vmap, std::string_view op = Op::CMP);
 
 // DAD: opcode_ins.py:108 load_array_exp.
 IRFormPtr LoadArrayExp(std::string_view val_a, std::string_view val_b,
@@ -440,6 +444,8 @@ public:
     // a non-pure default returning nullptr so existing parity tests (which
     // never trigger move-result) need not override.
     virtual IRFormPtr Last() { return nullptr; }
+    // Beyond-DAD (dexllm#103): the byte range of the instruction being built.
+    virtual void At(uint32_t /*begin*/, uint32_t /*end*/) {}
 };
 
 struct MethodRef {

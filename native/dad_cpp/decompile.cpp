@@ -14,6 +14,7 @@
 #include "graph.h"
 #include "instruction.h"
 #include "instruction_dispatch.h"
+#include "reference_types.h"
 #include "util.h"
 #include "writer.h"
 
@@ -132,7 +133,10 @@ bool DvMethod::BuildProcessedGraph() {
             continue;
         }
     }
+    RecordNumberArrays(*graph_, chains.ud, m.cls_name, declared_params_,
+                       direct_supertypes_);
     SplitVariables(*graph_, lvars, chains.du, chains.ud);
+    TypeParamsAndCopies(*graph_, lvars, declared_params_);
     // Beyond-DAD: an unsplit reused `this` register (`this = X`, invalid Java) is
     // materialised as a fresh local seeded `vX = this`. Only fires when a `this =`
     // would be emitted; on success the graph changed (injected copy + renumbered
@@ -143,6 +147,8 @@ bool DvMethod::BuildProcessedGraph() {
                                          m.ret_type, m.name == "<init>",
                                          is_assignable_);
     }
+    const bool mat_params =
+        MaterializeNarrowParams(*graph_, lvars, declared_params_);
     // Beyond-DAD: re-type `<init>` constructor results from the now-finalized
     // base (split_variables can read a stale base for them — version order).
     // dexllm#86 — `declared_params_` is recorded where the `Param`s are built,
@@ -154,11 +160,18 @@ bool DvMethod::BuildProcessedGraph() {
     // Recompute the chains BEFORE the type passes when the graph changed:
     // dexllm#94's narrow-integral pass reads them (FixInitResultTypes itself
     // changes no instruction and no loc, so they stay valid after it).
-    if (mat_this) {
+    if (mat_this || mat_params) {
         graph_->number_ins();
         chains = BuildDefUse(*graph_, lparam_keys);
     }
     FixInitResultTypes(*graph_, m.ret_type, declared_params_, &chains.ud);
+    if (MaterializeReferenceParams(*graph_, lvars, chains.ud, m.cls_name,
+                                   m.ret_type, declared_params_, direct_supertypes_)) {
+        graph_->number_ins();
+        chains = BuildDefUse(*graph_, lparam_keys);
+    }
+    JoinReferenceTypes(*graph_, lvars, chains.ud, m.cls_name, m.ret_type,
+                       declared_params_, direct_supertypes_);
     DeadCodeElimination(*graph_, chains.du, chains.ud);
     // dexllm#93: record each fill-array-data target's type now that the type
     // passes have run, before RegisterPropagation can fold into the target.
@@ -181,6 +194,8 @@ bool DvMethod::BuildProcessedGraph() {
         };
     }
     RegisterPropagation(*graph_, chains.du, chains.ud, stable_field);
+    TypeBitwiseNodes(*graph_);
+    CastImpossibleTests(*graph_, direct_supertypes_);
 
     // dvars for PlaceDeclarations — string-keyed mirror of lvars.
     std::unordered_map<std::string, IRFormPtr> dvars;

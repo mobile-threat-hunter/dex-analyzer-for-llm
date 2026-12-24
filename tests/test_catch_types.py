@@ -33,7 +33,7 @@ CLAUSES = {
     ],
     # the catch variable is unused, so it never reaches SplitVariables; a
     # String is the last write (the clause rule)
-    "deadCatch()Ljava/lang/String;": ["catch (java.io.IOException v0)"],
+    "deadCatch()Ljava/lang/String;": ["catch (java.io.IOException v0_5)"],
     "catchAll()Ljava/lang/Object;": ["catch (Throwable v0_0)"],
     # one register, two handlers that merge: each clause names its own
     "mergedHandlers()V": [
@@ -49,7 +49,7 @@ CLAUSES = {
         "catch (java.io.IOException v0_1_e)",
         "catch (IllegalStateException v0_1_e1)",
     ],
-    "primCatch()I": ["catch (java.io.IOException v0)"],
+    "primCatch()I": ["catch (java.io.IOException v0_5)"],
     "stringAndCatch()V": ["catch (java.io.IOException v0_1_e)"],
     "intAndCatch()V": ["catch (java.io.IOException v0_1_e)"],
 }
@@ -57,13 +57,14 @@ CLAUSES = {
 # the variable a null and two handler types reach is either exception: the
 # declaration names their common type, on the unsplit and the split path
 DECLARATIONS = {
-    "nullThenTwoHandlers()V": "Throwable v0 = null;",
-    "nullThenTwoHandlersSplit()V": "Throwable v0_1 = null;",
-    # a real def of another type merged with a handler keeps its own type: the
-    # handler type wins only over null (adversarial review: `IOException v0_1 =
-    # 7` and `IOException v0_1 = "s"` before this rule)
-    "stringAndCatch()V": "String v0_1;",
-    "intAndCatch()V": "int v0_1;",
+    "nullThenTwoHandlers()V": "Exception v0 = null;",
+    "nullThenTwoHandlersSplit()V": "Exception v0_1 = null;",
+    # a real def of another type merged with a handler: what both are (was
+    # `String v0_1`, which cannot hold the exception)
+    "stringAndCatch()V": "Object v0_1;",
+    # an int and an exception in one register is a conflict no VM lets anything
+    # read; it is passed where an object is wanted
+    "intAndCatch()V": "java.io.IOException v0_1;",
 }
 
 _CATCH = re.compile(r"catch \([\w.$\[\]]+ (?:v\w+|_)\)")

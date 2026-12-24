@@ -596,6 +596,29 @@ check-cast. Text and AST read one definition (`ConstantAt`), so they agree.
 | `float` / `double` | the raw bits | the IEEE-754 literal (`1f`, `Double.NaN`) |
 | any of the above | a value the type cannot hold (`takeZ(2)`, `takeRef(1)`, `takeB(200)`) | the integer, unchanged — ART checks only the category at a narrow position, so such a dex is legal and a cast or a `true` would assert a value the callee does not receive |
 
+**A value takes it too (dexllm#100, dexllm#101).** Dalvik keeps a boolean and an
+`int` in the same register and converts neither; Java converts neither for you.
+Where the two meet, the text says which way:
+
+| value | position | rendered |
+|---|---|---|
+| a boolean | an `int` parameter, field, element, index, operand, `switch` | `(z ? 1 : 0)` |
+| an `int` | a `boolean` one | `(i != 0)` |
+| an `int` | a `byte` / `short` / `char` one | `((char) i)` |
+| an `Object` | a reference parameter or receiver the declared type does not suit | `((String) o)` |
+
+In the AST the first is a node of its own, `["Conditional", [cond, a, b]]`, also
+used for a `cmp-*` result that is a number and not an `if`'s comparison:
+`(a > b ? 1 : (a == b ? 0 : -1))` (dexllm#95). `&`, `|` and `^` of two booleans stay
+boolean.
+
+**A variable several values reach** is declared with a type that holds them all
+(dexllm#135): the nearest superclass they share that every use accepts, or an
+interface a use asks for, from the loaded dexes and a compiled-in table of the
+SDK's classes. When nothing is known in common it is `Object`, and the uses cast.
+A parameter whose register is given a value its declared type does not take becomes
+a local that starts as a copy of it: `Object v3 = p1;`.
+
 A boolean flag held in a register is typed the same way: a version reaching a
 `boolean` parameter, field, array element or return is declared `boolean` when
 every def is 0/1 and no use needs a number, together with every version it is

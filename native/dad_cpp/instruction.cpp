@@ -173,7 +173,7 @@ std::string Param::ToString() const {
 
 // DAD: instruction.py:183 ThisParam.__init__(value, atype)
 ThisParam::ThisParam(std::string_view value, std::string_view atype)
-    : Param(value, atype) {
+    : Param(value, atype), cls(atype) {
     this_flag = true;
     super_flag = false;
 }
@@ -961,9 +961,11 @@ ArrayLoadExpression::ArrayLoadExpression(IRFormPtr arg, IRFormPtr index,
 // DAD: instruction.py:789 — strip one leading '[' from array's type.
 // Python: `self.var_map[self.array].get_type().replace('[', '', 1)`.
 std::string ArrayLoadExpression::get_type() const {
+    // Beyond-DAD: the array this load reads, not the one last kept in its register.
+    if (type != "O" && array_use().size() == 2) return array_use().substr(1);
     auto it = var_map.find(array_);
     if (it == var_map.end() || !it->second) return {};
-    std::string at = it->second->get_type();
+    std::string at = ArrayUseType(it->second.get(), array_use());
     auto pos = at.find('[');
     if (pos != std::string::npos) at.erase(pos, 1);
     return at;
@@ -1394,7 +1396,10 @@ UnaryExpression::UnaryExpression(std::string_view op, IRFormPtr arg,
     type = std::string{atype};
 }
 
+// Beyond-DAD: DAD gives the operand's type. `-b` is an int for a byte `b`, and
+// the operand is a register that may still have its last write's type.
 std::string UnaryExpression::get_type() const {
+    if (!type.empty()) return type;
     auto it = var_map.find(arg_);
     return (it != var_map.end() && it->second)
             ? it->second->get_type() : std::string{};
@@ -1727,6 +1732,54 @@ std::optional<ConstLiteral> ConstantAt(ConstContext ctx,
     return std::nullopt;
 }
 
+// Beyond-DAD (dexllm#101) — see instruction.h.
+namespace {
+bool IsNarrowInt(std::string_view t) {
+    return t == "I" || t == "B" || t == "S" || t == "C";
+}
+}  // namespace
+
+BoolConversion BoolConversionAt(std::string_view pt, const IRForm* operand) {
+    if (!operand || dynamic_cast<const Constant*>(operand))
+        return BoolConversion::None;
+    const std::string t = operand->get_type();
+    // `J`: the count of a long shift, whose node is typed by the shifted value
+    if (t == "Z" && (IsNarrowInt(pt) || pt == "J")) return BoolConversion::ToInt;
+    if (pt == "Z" && IsNarrowInt(t)) return BoolConversion::ToBool;
+    return BoolConversion::None;
+}
+
+bool CastAt(std::string_view pt, const IRForm* operand) {
+    if (pt == "B" || pt == "S" || pt == "C") {
+        if (!operand || dynamic_cast<const Constant*>(operand)) return false;
+        const std::string t = operand->get_type();
+        return IsNarrowInt(t) && t != pt && !(t == "B" && pt == "S");
+    }
+    return operand && !dynamic_cast<const Constant*>(operand) &&
+           !pt.empty() &&
+           (pt.front() == 'L' || pt.front() == '[') &&
+           pt != "Ljava/lang/Object;" &&
+           operand->get_type() == "Ljava/lang/Object;";
+}
+
+std::string ArrayUseType(const IRForm* array, std::string_view array_use) {
+    return CastAt(array_use, array) ? std::string(array_use)
+           : array                  ? array->get_type() : std::string();
+}
+
+std::string ComparedPositionType(std::string_view op, std::string_view etype,
+                                 const IRForm* a, const IRForm* b) {
+    const bool za = a && a->get_type() == "Z", zb = b && b->get_type() == "Z";
+    if (!za && !zb) return std::string(etype);
+    auto zero_or_one = [](const IRForm* f) {
+        const Constant* c = AsNarrowConst(f);
+        return c && (c->get_int_value() == 0 || c->get_int_value() == 1);
+    };
+    const bool equality = op == "==" || op == "!=";
+    return equality && (za || zero_or_one(a)) && (zb || zero_or_one(b)) ? "Z"
+                                                                        : "I";
+}
+
 std::string ArrayStorePositionType(std::string_view kind,
                                    std::string_view array_type) {
     const std::string_view elem =
@@ -1737,7 +1790,7 @@ std::string ArrayStorePositionType(std::string_view kind,
     if (kind == "O")
         return (!elem.empty() && (elem[0] == 'L' || elem[0] == '['))
                    ? std::string(elem) : std::string("Ljava/lang/Object;");
-    if (elem == "F" || elem == "D") return std::string(elem);
+    if (elem == "F" || elem == "D" || elem == "I") return std::string(elem);
     return {};
 }
 

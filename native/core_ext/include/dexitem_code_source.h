@@ -48,8 +48,8 @@ public:
     std::optional<ClassInfo>
                        GetClassInfo(std::string_view class_descriptor) override;
     FieldInfo          GetFieldInfo(uint16_t, uint32_t) override;
-    bool               IsAssignable(std::string_view sub,
-                                    std::string_view super) override;
+    std::optional<std::vector<std::string>>
+                       DirectSupertypes(std::string_view desc) override;
     bool               IsStableFinalField(std::string_view cls, std::string_view name,
                                     std::string_view type) override;
     dexkit::dad::MemberClassInfo MemberClass(std::string_view class_descriptor) override;

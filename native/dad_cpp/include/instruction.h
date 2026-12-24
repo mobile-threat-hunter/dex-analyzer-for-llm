@@ -356,6 +356,10 @@ public:
     // DAD: instruction.py:194 __str__ → 'THIS'
     std::string ToString() const override;
 
+    // Beyond-DAD: the class it was made with. `type` is the register's, which a
+    // later write to the register changes.
+    const std::string cls;
+
     // DAD: instruction.py:187 self.super — toggled by callers when emitting super().
     bool super_flag = false;
     void Accept(Visitor& v) override;
@@ -491,8 +495,20 @@ public:
     void Accept(Visitor& v) override;
 };
 
+// Beyond-DAD: the type of the array an instruction reads, writes or measures,
+// from the definitions that reach it (JoinReferenceTypes). A variable declared
+// `Object` holds more than that array, so the use casts it. Empty when unknown.
+class ArrayUse {
+public:
+    const std::string& array_use() const noexcept { return array_use_; }
+    void set_array_use(std::string t) { array_use_ = std::move(t); }
+
+private:
+    std::string array_use_;
+};
+
 // DAD: instruction.py:322 ArrayStoreInstruction — `array[index] = rhs`.
-class ArrayStoreInstruction : public IRForm {
+class ArrayStoreInstruction : public IRForm, public ArrayUse {
 public:
     ArrayStoreInstruction(IRFormPtr rhs, IRFormPtr array,
                           IRFormPtr index, std::string_view atype);
@@ -758,7 +774,7 @@ public:
 };
 
 // DAD: instruction.py:771 ArrayLoadExpression — aget IR (array + index).
-class ArrayLoadExpression : public ArrayExpression {
+class ArrayLoadExpression : public ArrayExpression, public ArrayUse {
 public:
     ArrayLoadExpression(IRFormPtr arg, IRFormPtr index, std::string_view atype);
 
@@ -782,7 +798,7 @@ private:
 };
 
 // DAD: instruction.py:826 ArrayLengthExpression — array.length, returns int.
-class ArrayLengthExpression : public ArrayExpression {
+class ArrayLengthExpression : public ArrayExpression, public ArrayUse {
 public:
     explicit ArrayLengthExpression(IRFormPtr array);
 
@@ -982,9 +998,13 @@ protected:
 };
 
 // DAD: instruction.py:1138 BinaryCompExpression — trivial subclass, visit only.
+// Beyond-DAD (dexllm#95): `type` is the width of the OPERANDS, the value is an
+// `int`. One an `if` tests is written `a < b`; any other is written as
+// `a > b ? 1 : (a == b ? 0 : -1)`, which reads each operand twice.
 class BinaryCompExpression : public BinaryExpression {
 public:
     using BinaryExpression::BinaryExpression;
+    std::string get_type() const override { return "I"; }
     void Accept(Visitor& v) override;
 };
 
@@ -1259,6 +1279,37 @@ struct ConstLiteral {
 std::optional<ConstLiteral> ConstantAt(ConstContext ctx,
                                        std::string_view position_type,
                                        const IRForm* operand);
+
+// Beyond-DAD (dexllm#101, dexllm#110). Dalvik keeps a boolean in the same 32-bit
+// register as an int and never converts between them; Java has no implicit
+// conversion either way. So a value whose type is one kind, at a position of
+// the other, needs the conversion written out:
+//   ToInt   — a boolean where a number is needed: `(x ? 1 : 0)`
+//   ToBool  — a number where a boolean is needed: `(x != 0)`
+// Like `ConstantAt`, this is the ONE definition both emitters read at every
+// typed position. A Constant is never converted — `ConstantAt` spells it.
+enum class BoolConversion { None, ToInt, ToBool };
+BoolConversion BoolConversionAt(std::string_view position_type,
+                                const IRForm* operand);
+
+// Beyond-DAD: a value declared `Object` because no one type fits its every
+// definition and use (JoinReferenceTypes, or a register DAD could not split)
+// needs a cast wherever a more specific reference is taken. The one definition
+// both emitters read at a typed position; a receiver or a field's owner is cast
+// to the class the reference names (`emit_base_maybe_cast`).
+// Likewise a number at a byte / short / char position that does not hold its
+// type: the bytecode truncates in place, or the verifier proved the value fits
+// (`c = neg ? 45 : 43`).
+bool CastAt(std::string_view position_type, const IRForm* operand);
+// The array's own type, or the one its use casts it to.
+std::string ArrayUseType(const IRForm* array, std::string_view array_use);
+
+// The type of the position each side of an `==` / `!=` / ordered comparison is
+// in, given its OTHER side: `Z` when both sides are boolean (a 0/1 constant
+// beside a boolean is one), `I` when only one of them is or the comparison is
+// ordered, else `etype` (the comparison's own F / D context).
+std::string ComparedPositionType(std::string_view op, std::string_view etype,
+                                 const IRForm* a, const IRForm* b);
 
 // The declared type of an array-store position, for `ConstantAt`. The aput
 // OPCODE states the element kind for boolean / byte / char / short / object

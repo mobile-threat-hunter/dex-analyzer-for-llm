@@ -33,17 +33,14 @@ FIXTURE = DATA / "catch-copy.dex"
 DECLS = {
     # the issue's shape: v1 is last written with a String on the joined path
     "stale()V": ["java.io.IOException v0_1 = v0_0;"],
-    # two DIFFERENT handler types into one register: REFUSED, since their
-    # common supertype needs the class hierarchy (see subtypes). The
-    # `IllegalStateException` is the pre-existing move-source answer, and it is
-    # wrong for the IOException arm -- recorded, not this change's
-    "twoHandlers()V": ["IllegalStateException v1_1;"],
+    # two DIFFERENT handler types into one register: their common supertype
+    "twoHandlers()V": ["Exception v1_1;"],
     "withNull()V": ["java.io.IOException v1_0 = null;"],
     # the loop after the handler is rendered since dexllm#134: the copies are
     # declared inside it, with the handler type
     "loop()V": ["java.io.IOException v1 = v0_0;", "java.io.IOException v2_1 = v1;"],
-    "orString()V": ["String v1;"],
-    "orCall()V": ["java.io.IOException v1_0;"],
+    "orString()V": ["Object v1;"],
+    "orCall()V": ["Object v1_0;"],
     # a parameter reaches it: the parameter's type, as before
     "orParam(Ljava/lang/Throwable;)V": ["Throwable v1_0 = p2;"],
     # every register last written with a String on the joined path; the copy

@@ -188,15 +188,25 @@ public:
     // DAD: graph.py:444 new — Variable('tmp%d' % ++num); ret = it; return it.
     IRFormPtr New() override;
     // DAD: graph.py:449 set_to.
-    void SetTo(IRFormPtr v) override { ret_ = std::move(v); }
-    // DAD: graph.py:452 last.
-    IRFormPtr Last() override { return ret_; }
+    void SetTo(IRFormPtr v) override { results_[end_] = ret_ = std::move(v); }
+    // DAD: graph.py:452 last. Beyond-DAD (dexllm#103): a move-result takes the
+    // result of the invoke it FOLLOWS. The last one built can be another block's.
+    IRFormPtr Last() override {
+        auto it = results_.find(begin_);
+        return it == results_.end() ? ret_ : it->second;
+    }
+    void At(uint32_t begin, uint32_t end) override {
+        begin_ = begin;
+        end_ = end;
+    }
 
     int num() const noexcept { return num_; }
 
 private:
     int num_ = 0;
     IRFormPtr ret_;
+    uint32_t begin_ = 0, end_ = 0;
+    std::unordered_map<uint32_t, IRFormPtr> results_;  // by where the invoke ends
 };
 
 // DAD: util.py:134 build_path — recursive backward BFS from node2 to node1.

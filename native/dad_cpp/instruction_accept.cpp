@@ -95,7 +95,7 @@ void MoveResultExpression::Accept(Visitor& v) {
 // =============================================================================
 void ArrayStoreInstruction::Accept(Visitor& v) {
     v.visit_astore(MapGet(*this, array_), MapGet(*this, index_),
-                   MapGet(*this, rhs_), type);
+                   MapGet(*this, rhs_), type, array_use());
 }
 
 void StaticInstruction::Accept(Visitor& v) {
@@ -144,11 +144,11 @@ void CheckCastExpression::Accept(Visitor& v) {
 // Array load / length / new / filled / fill
 // =============================================================================
 void ArrayLoadExpression::Accept(Visitor& v) {
-    v.visit_aload(MapGet(*this, array_), MapGet(*this, idx_));
+    v.visit_aload(MapGet(*this, array_), MapGet(*this, idx_), array_use());
 }
 
 void ArrayLengthExpression::Accept(Visitor& v) {
-    v.visit_alength(MapGet(*this, array_));
+    v.visit_alength(MapGet(*this, array_), array_use());
 }
 
 void NewArrayExpression::Accept(Visitor& v) {
@@ -195,7 +195,7 @@ void BinaryExpression::Accept(Visitor& v) {
 }
 
 void BinaryCompExpression::Accept(Visitor& v) {
-    v.visit_cond_expression(op_, get_type(), MapGet(*this, arg1_),
+    v.visit_cond_expression(op_, type, MapGet(*this, arg1_),
                             MapGet(*this, arg2_));
 }
 

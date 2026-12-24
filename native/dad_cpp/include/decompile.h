@@ -17,6 +17,7 @@
 #include "graph.h"
 #include "method_snapshot.h"
 #include "opcode_ins.h"
+#include "reference_types.h"
 #include "writer.h"
 
 namespace dexkit::dad {
@@ -39,6 +40,9 @@ public:
     using IsAssignableFn =
         std::function<bool(std::string_view sub, std::string_view super)>;
     void SetIsAssignable(IsAssignableFn f) { is_assignable_ = std::move(f); }
+
+    // The hierarchy itself, for JoinReferenceTypes. Unset: no class is known.
+    void SetDirectSupertypes(DirectSupertypesFn f) { direct_supertypes_ = std::move(f); }
 
     // dexllm#125 — field-finality oracle (cls, name, type), injected from the
     // IDexCodeSource. Unset means "unknown" for every field (conservative).
@@ -74,6 +78,7 @@ private:
 
     std::shared_ptr<const MethodSnapshot> snap_;
     IsAssignableFn is_assignable_;
+    DirectSupertypesFn direct_supertypes_;
     IsStableFinalFieldFn is_stable_final_field_;
     Vmap vmap_;
     std::vector<int> lparams_;

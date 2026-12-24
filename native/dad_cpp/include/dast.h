@@ -147,6 +147,10 @@ private:
     // the rule writer.cpp emit_const_at shares, so the AST agrees with the text.
     AstValue visit_const_at(ConstContext ctx, std::string_view target,
                             IRForm* operand);
+    // An array index, an array size and a switch operand are `int` positions.
+    AstValue visit_int(IRForm* operand);
+    // An array that is read, written or measured: `((int[]) v)[0]`.
+    AstValue visit_array(IRForm* array, std::string_view array_use);
     AstValue visit_arr_data(const std::vector<int64_t>& value, char elem = 'I');
     AstValue visit_decl(Variable* var, AstValue init = AstValue::Null());
 

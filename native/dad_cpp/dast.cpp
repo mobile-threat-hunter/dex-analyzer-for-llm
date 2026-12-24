@@ -115,6 +115,11 @@ AV FieldAccess(AV triple, AV left) {
 AV Cast(AV tn, AV arg) {
     return AV::Arr({AV::Str("Cast"), AV::Arr({std::move(tn), std::move(arg)})});
 }
+// Beyond-DAD (dexllm#101): `cond ? a : b`, which DAD has no node for.
+AV Conditional(AV cond, AV a, AV b) {
+    return AV::Arr({AV::Str("Conditional"),
+                    AV::Arr({std::move(cond), std::move(a), std::move(b)})});
+}
 // DAD: dast.py:711/714 unary_postfix/prefix → ['Unary', [left], op, is_postfix]
 AV UnaryPrefix(std::string op, AV left) {
     return AV::Arr({AV::Str("Unary"), AV::Arr({std::move(left)}),
@@ -662,9 +667,11 @@ AstValue JSONWriter::ins_to_stmt(IRForm* op, bool is_ctor) {
 
 // DAD: dast.py:382 write_inplace_if_possible.
 AstValue JSONWriter::write_inplace_if_possible(IRForm* lhs, IRForm* rhs) {
-    if (auto* bin = dynamic_cast<BinaryExpression*>(rhs)) {
+    if (auto* bin = dynamic_cast<BinaryExpression*>(rhs);
+        bin && !dynamic_cast<BinaryCompExpression*>(bin)) {
         IRForm* arg1 = MapGet(bin, bin->arg1_id());
-        if (lhs == arg1) {
+        if (lhs == arg1 && lhs &&
+            BoolConversionAt(lhs->get_type(), bin) == BoolConversion::None) {
             IRForm* exp_rhs = MapGet(bin, bin->arg2_id());
             auto* cst = dynamic_cast<Constant*>(exp_rhs);
             const std::string& bop = bin->op();
@@ -702,10 +709,41 @@ AstValue JSONWriter::typed_rhs_expr(IRForm* lhs, IRForm* rhs) {
 // Beyond-DAD (dexllm#102): an untyped integer Constant in the declared type of
 // the position that consumes it. WHAT it means is `ConstantAt` (instruction.h),
 // the definition writer.cpp emit_const_at shares; this only builds the node.
+AstValue JSONWriter::visit_int(IRForm* operand) {
+    return visit_const_at(ConstContext::Operand, "I", operand);
+}
+
+AstValue JSONWriter::visit_array(IRForm* array, std::string_view array_use) {
+    return CastAt(array_use, array)
+               ? visit_const_at(ConstContext::Value, array_use, array)
+               : visit_expr(array);
+}
+
 AstValue JSONWriter::visit_const_at(ConstContext ctx, std::string_view target,
                                     IRForm* operand) {
     const auto lit = ConstantAt(ctx, target, operand);
-    if (!lit) return visit_expr(operand);
+    if (!lit) {
+        // dexllm#101: `BoolConversionAt`, the text Writer's emit_at twin
+        AstValue expr = visit_expr(operand);
+        if (CastAt(target, operand))
+            return Parenthesis(Cast(ParseDescriptor(std::string(target)),
+                                    std::move(expr)));
+        switch (BoolConversionAt(target, operand)) {
+            case BoolConversion::ToInt: {
+                AstValue num = Parenthesis(Conditional(
+                    std::move(expr), LiteralInt(1), LiteralInt(0)));
+                // `cond ? 1 : 0` is an `int`, which no byte / short / char takes
+                if (target != "B" && target != "S" && target != "C") return num;
+                return Parenthesis(Cast(ParseDescriptor(std::string(target)),
+                                        std::move(num)));
+            }
+            case BoolConversion::ToBool:
+                return Parenthesis(BinaryInfix(std::string(Op::NEQUAL),
+                                               std::move(expr), LiteralInt(0)));
+            case BoolConversion::None: break;
+        }
+        return expr;
+    }
     using K = ConstLiteral::Kind;
     switch (lit->kind) {
         case K::Bool: return LiteralBool(lit->raw != 0);
@@ -737,21 +775,21 @@ AstValue JSONWriter::visit_expr(IRForm* op) {
     if (!op) return Dummy({AstValue::Str("??? Unexpected op: null")});
 
     if (auto* x = dynamic_cast<ArrayLengthExpression*>(op)) {
-        AstValue expr = visit_expr(MapGet(x, x->array_id()));
+        AstValue expr = visit_array(MapGet(x, x->array_id()), x->array_use());
         AstValue triple = AstValue::Arr({AstValue::Null(),
                                          AstValue::Str("length"),
                                          AstValue::Null()});
         return FieldAccess(std::move(triple), std::move(expr));
     }
     if (auto* x = dynamic_cast<ArrayLoadExpression*>(op)) {
-        return ArrayAccess(visit_expr(MapGet(x, x->array_id())),
-                           visit_expr(MapGet(x, x->idx_id())));
+        return ArrayAccess(visit_array(MapGet(x, x->array_id()), x->array_use()),
+                           visit_int(MapGet(x, x->idx_id())));
     }
     if (auto* x = dynamic_cast<ArrayStoreInstruction*>(op)) {
         IRForm* array = MapGet(x, x->array_id());
-        AstValue arr = ArrayAccess(visit_expr(array),
-                                   visit_expr(MapGet(x, x->index_id())));
-        const std::string at = array ? array->get_type() : std::string();
+        AstValue arr = ArrayAccess(visit_array(array, x->array_use()),
+                                   visit_int(MapGet(x, x->index_id())));
+        const std::string at = ArrayUseType(array, x->array_use());
         // dexllm#102: the aput opcode's element kind, else the array's F/D.
         return Assignment(std::move(arr),
                           visit_const_at(ConstContext::Value,
@@ -771,7 +809,8 @@ AstValue JSONWriter::visit_expr(IRForm* op) {
     if (auto* x = dynamic_cast<BinaryExpression*>(op)) {
         // the expression's own type ("D"/"F") is the reliable F/D context for a
         // raw-bits int-const operand (mirrors writer.cpp visit_binary_expression).
-        const std::string et = x->get_type();
+        auto* cmp = dynamic_cast<BinaryCompExpression*>(op);
+        const std::string et = cmp ? cmp->type : x->get_type();
         IRForm* a1 = MapGet(x, x->arg1_id());
         IRForm* a2 = MapGet(x, x->arg2_id());
         // dexllm#94: a 0/1 operand of a boolean (`Z`-typed) bitwise op is
@@ -781,8 +820,19 @@ AstValue JSONWriter::visit_expr(IRForm* op) {
                 return LiteralBool(*b);
             return visit_const_at(ConstContext::Operand, et, a);
         };
+        if (x->op() == Op::CMP || x->op() == Op::CMPG) {
+            // dexllm#95: the text Writer's visit_cond_expression
+            const bool g = x->op() == Op::CMPG;
+            auto test = [&](std::string_view with) {
+                return BinaryInfix(std::string(with), operand(a1), operand(a2));
+            };
+            return Parenthesis(Conditional(
+                test(g ? Op::LOWER : Op::GREATER), LiteralInt(g ? -1 : 1),
+                Parenthesis(Conditional(test(Op::EQUAL), LiteralInt(0),
+                                        LiteralInt(g ? 1 : -1)))));
+        }
         AstValue expr = BinaryInfix(x->op(), operand(a1), operand(a2));
-        if (!dynamic_cast<BinaryCompExpression*>(op)) expr = Parenthesis(std::move(expr));
+        if (!cmp) expr = Parenthesis(std::move(expr));
         return expr;
     }
     if (auto* x = dynamic_cast<CheckCastExpression*>(op)) {
@@ -796,8 +846,10 @@ AstValue JSONWriter::visit_expr(IRForm* op) {
         const std::string et = x->get_type();
         IRForm* a1 = MapGet(x, x->arg1_id());
         IRForm* a2 = MapGet(x, x->arg2_id());
-        return BinaryInfix(x->op(), visit_const_at(ConstContext::Operand, et, a1),
-                           visit_const_at(ConstContext::Operand, et, a2));
+        const std::string pt = ComparedPositionType(x->op(), et, a1, a2);
+        const auto ctx = pt == "Z" ? ConstContext::Value : ConstContext::Operand;
+        return BinaryInfix(x->op(), visit_const_at(ctx, pt, a1),
+                           visit_const_at(ctx, pt, a2));
     }
     if (auto* x = dynamic_cast<ConditionalZExpression*>(op)) {
         IRForm* arg = MapGet(x, x->arg_id());
@@ -805,8 +857,10 @@ AstValue JSONWriter::visit_expr(IRForm* op) {
             bce->set_op(x->op());
             return visit_expr(arg);
         }
-        AstValue expr = visit_expr(arg);
         std::string atype = arg ? arg->get_type() : std::string();
+        if (atype == "Z" && x->op() != Op::EQUAL && x->op() != Op::NEQUAL)
+            return BinaryInfix(x->op(), visit_int(arg), LiteralInt(0));
+        AstValue expr = visit_expr(arg);
         if (atype == "Z") {
             if (x->op() == Op::EQUAL) expr = UnaryPrefix("!", std::move(expr));
         } else if (!atype.empty() &&
@@ -860,11 +914,14 @@ AstValue JSONWriter::visit_expr(IRForm* op) {
     }
     if (auto* x = dynamic_cast<InstanceExpression*>(op)) {
         std::array<std::string, 3> tr{StripL(x->clsdesc()), x->name(), x->ftype()};
-        return FieldAccess(TripleAV(tr), visit_expr(MapGet(x, x->arg_id())));
+        return FieldAccess(TripleAV(tr), visit_const_at(ConstContext::Operand, x->clsdesc(),
+                                                        MapGet(x, x->arg_id())));
     }
     if (auto* x = dynamic_cast<InstanceInstruction*>(op)) {
         std::array<std::string, 3> tr{StripL(x->clsdesc()), x->name(), x->atype()};
-        AstValue lhs = FieldAccess(TripleAV(tr), visit_expr(MapGet(x, x->lhs_id())));
+        AstValue lhs = FieldAccess(TripleAV(tr),
+                                   visit_const_at(ConstContext::Operand, x->clsdesc(),
+                                                  MapGet(x, x->lhs_id())));
         return Assignment(std::move(lhs),
                           visit_const_at(ConstContext::Value, x->atype(),
                                          MapGet(x, x->rhs_id())));
@@ -902,8 +959,11 @@ AstValue JSONWriter::visit_expr(IRForm* op) {
             }
             // else: Variable base — fall through to dummy <init> call.
         }
+        const std::string_view owner =
+            x->name() == "<init>" ? std::string_view() : std::string_view(x->triple()[0]);
         return MethodInvocation(TripleAV(tr), x->name(),
-                                visit_expr(base), std::move(params));
+                                visit_const_at(ConstContext::Operand, owner, base),
+                                std::move(params));
     }
     if (auto* x = dynamic_cast<MonitorEnterExpression*>(op)) {
         return Dummy({AstValue::Str("monitor enter("),
@@ -925,7 +985,7 @@ AstValue JSONWriter::visit_expr(IRForm* op) {
         std::string t = x->type;
         if (!t.empty()) t = t.substr(1);  // strip leading '['
         AstValue tn = ParseDescriptor(t);
-        return ArrayCreation(std::move(tn), {visit_expr(MapGet(x, x->size_id()))}, 1);
+        return ArrayCreation(std::move(tn), {visit_int(MapGet(x, x->size_id()))}, 1);
     }
     if (auto* x = dynamic_cast<NewInstance*>(op)) {
         return Dummy({AstValue::Str("new "), ParseDescriptor(x->get_type())});
@@ -948,7 +1008,7 @@ AstValue JSONWriter::visit_expr(IRForm* op) {
                                          MapGet(x, x->rhs_id())));
     }
     if (auto* x = dynamic_cast<SwitchExpression*>(op)) {
-        return visit_expr(MapGet(x, x->src_id()));
+        return visit_int(MapGet(x, x->src_id()));
     }
     if (auto* x = dynamic_cast<UnaryExpression*>(op)) {
         IRForm* lhs = MapGet(x, x->arg_id());

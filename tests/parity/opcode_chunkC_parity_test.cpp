@@ -13,15 +13,17 @@ static void check_str(const char* l, const std::string& g, const char* w) {
 int main() {
     using namespace dad;
 
-    // cmp family — all produce same shape, cmp_type differs internally.
+    // cmp family — all produce same shape, cmp_type differs internally. The cmpg
+    // op is a deliberate divergence from DAD, which writes `cmp` for both: it says
+    // what a NaN compares as, and a value the bytecode reads needs it (dexllm#95).
     Vmap vm; check_str("CmplFloat",  CmplFloat ("v0","v1","v2",vm)->ToString(),
               "ASSIGN(VAR_v0, (cmp VAR_v1 VAR_v2))");
     Vmap vm2; check_str("CmpgFloat", CmpgFloat ("v0","v1","v2",vm2)->ToString(),
-              "ASSIGN(VAR_v0, (cmp VAR_v1 VAR_v2))");
+              "ASSIGN(VAR_v0, (cmpg VAR_v1 VAR_v2))");
     Vmap vm3; check_str("CmplDouble",CmplDouble("v0","v1","v2",vm3)->ToString(),
               "ASSIGN(VAR_v0, (cmp VAR_v1 VAR_v2))");
     Vmap vm4; check_str("CmpgDouble",CmpgDouble("v0","v1","v2",vm4)->ToString(),
-              "ASSIGN(VAR_v0, (cmp VAR_v1 VAR_v2))");
+              "ASSIGN(VAR_v0, (cmpg VAR_v1 VAR_v2))");
     Vmap vm5; check_str("CmpLong",   CmpLong   ("v0","v1","v2",vm5)->ToString(),
               "ASSIGN(VAR_v0, (cmp VAR_v1 VAR_v2))");
 

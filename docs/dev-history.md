@@ -13258,3 +13258,90 @@ only — `IsAssignable`-style; it never enters a product path (embedded-only). S
 - **No more text post-passes**: structural defects must be fixed at the IR / structurer level (control_flow.py / dataflow.py mirrors), not in Writer output.
 - **Slicer's `SLICER_CHECK` failures** are thrown as `std::runtime_error` (not aborts) so a single bad method doesn't kill the process. Don't revert.
 - **External method refs** (entries in MethodIds without a ClassData in this dex) are detected via empty `access_flags` and produce empty Java output (matches DAD's effective behavior — DAD crashes on ExternalMethod, caller's try/except swallows).
+
+### Types that hold every value a variable is given (dexllm#95, #100, #101, #103, #104, #110, #135, #136, 2026-12-24)
+
+DAD gives a register version the type of its last write and an instruction the type
+of its opcode. Dalvik does not tell a boolean from an `int`, a `null` from a `0`, or
+one class from another, so three kinds of text came out that no compiler takes: a
+boolean where a number is wanted and the reverse (#100, #101, #110), a variable
+declared with the type of ONE of the values that meet in it (#104, #135, #136), and
+the pseudo-operator `cmp` (#95). Beyond-DAD throughout; the types are decided in the
+dataflow, and where Java wants a conversion one rule says so for both emitters.
+
+**Conversions, one rule each** (`instruction.cpp`, read by the Writer and the
+JSONWriter): `BoolConversionAt` -- `(z ? 1 : 0)` / `(i != 0)`; `CastAt` -- a
+declared `Object` at a position that takes something narrower, and a number at a
+`byte` / `short` / `char` one; `ComparedPositionType` -- what each side of a
+comparison is, given the other; `ArrayUseType` -- the array an instruction reads,
+from the definitions that reach it. `TypeBitwiseNodes` types `&` `|` `^` from their
+final operands. A `cmp-*` an `if` does not test is `(a > b ? 1 : (a == b ? 0 : -1))`
+with the NaN side the opcode has.
+
+**Reference types** (`reference_types.{h,cpp}`): `JoinReferenceTypes` declares a
+version with the most specific type every definition is and every use accepts, or
+`Object`, which the uses cast. The hierarchy is the loaded dexes and then a table of
+the SDK's classes (`sdk_hierarchy.inc`, from `scripts/gen_sdk_hierarchy.py`); the
+port method `IsAssignable` became `DirectSupertypes`, which can say "unknown".
+
+**Parameters:** a register that holds a parameter and is then given something its
+declared type does not hold becomes a local that starts as a copy of it
+(`MaterializeParams`). In a constructor the copy follows `super(...)` /
+`this(...)`, whose receiver d8 may have moved to a low register first.
+
+**Versions:** `TypeParamsAndCopies` types what is only copied, from the kind its
+`move` opcode states; `RecordNumberArrays` tells `aget` of a `float[]` from one of an
+`int[]`, which share an opcode; a write of another type nothing reads no longer
+types the variable (#104). A `move-result` takes the result of the invoke it
+follows, not of the last one built (#103).
+
+**Found on the way, inherited from DAD:** `>>>` was written `>>`, another value for
+every negative operand; `x.priv()` of a void private method read `x = x.priv()`.
+
+**Measured (a/b OFF = `ac7f14c3`, commit 9b0ea78, vs ON `6076f87a`, SAME capture):**
+262,612 methods of 34 `test_apk/APK` files: text changed 2,825 (2,053 distinct
+before/after pairs), no method whose AST alone changed, DECOMPILE ERROR 0 -> 0,
+51 bodies marked as before. javac gate over 2,303 changed distinct methods, corpus
+and fixtures: **clean 434 -> 2,131, errors 4,555 -> 845**; incompatible types 2,878
+-> 83, bad operand types 529 -> 1, incomparable types 91 -> 0; **1 BROKE**, below.
+The issue's own census (dexllm#110, a boolean constant or variable at a numeric
+position and the reverse) is 321 -> 0.
+
+**Cost:** the passes read more than DAD's do: 12,000 methods of tvleanback, one
+thread, best of seven, 1.16 s -> 1.43 s. It is spread over the passes, no one of
+which dominates.
+
+**Gates:** parity 29/29; 2,950 passed (2,492 with no corpus, 2,813 with the committed
+one); sweep of 242,521 blocks, 0 crashes, 0 errors; three hash seeds, one output;
+jadx-parity `type_jaccard` floor raised to 0.3523. 141 mutants of the C++, all killed
+(a build failure is not a kill). Fuzzed: 2,400 smali bodies of merged references,
+each re-compiled and run beside its bytecode, 0 different answers; 2,400 Java
+programs through d8, whose only differences are a NullPointerException of a dead
+`aload` the output drops, as DAD's does; 3,052 crafted dexes, no crash.
+
+**Eight review rounds.** The defects were in the answers to the round before more
+often than in the first design: the copy of a parameter that landed ahead of
+`super(...)`, then ahead of it only when the receiver was moved; the copy whose type
+was raised past the array it reads, then the one kept while its source was raised.
+Two walks were quadratic or worse on crafted input (nested arrays through a chain of
+copies) and one hung on classes that extend each other; each is a fixture or a
+worklist that visits a node once per change. The last two rounds were about one
+line, a copy declared narrower than its source: raising the source to `Object` broke
+a `throw` of it and a parameter; casting the copy unconditionally threw where the
+bytecode does not. It is cast only when every value that reaches it is of that type.
+
+**Residuals, recorded:**
+
+* A `char` or `boolean` expression at an `(I)` parameter may choose another
+  overload when recompiled. A whole `double` prints without `.0` (dexllm#118).
+* A register shared by a float's bits and an `int` declares one of the two.
+* A variable that only ever holds null stays `int v0 = 0` when it is used as a
+  primitive array.
+* Two classes nobody declares join to the last written; a cast between unrelated
+  non-final classes is not routed through `Object`. A copy of a value that may or
+  may not be of the copy's class, its superclass being unknown, is left as it is and
+  does not compile: a cast would claim what nobody knows.
+* A constructor with two `this()` calls, or one in a `try`, puts the copy first;
+  Java has no legal form for either.
+* The gate's one BROKE, `LEdges;-><init>(SZ)V`, is such a body: its old error was
+  classed as noise by the gate and hid the rest.

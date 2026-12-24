@@ -48,14 +48,14 @@ int main() {
     check_str("BinLit.type",    bel.get_type(),        "I");
     check_str("BinLit.__str__", bel.ToString(),        "(+ VAR_v0 CST_5)");
 
-    // UnaryExpression — note Python's get_type returns var's type (None for fresh Variable)
+    // UnaryExpression
     auto v0b = std::make_shared<dad::Variable>("v0");
     dad::UnaryExpression ue("-", v0b, "I");
     check_str("UnExp.op",       ue.op(),               "-");
     check_str("UnExp.arg",      ue.arg_id(),           "v0");
     check_str("UnExp.type",     ue.type,               "I");
-    // get_type returns var's type — Variable inits with empty type (matches Python None)
-    check_str("UnExp.get_type", ue.get_type(),         "");
+    // Beyond-DAD: the operation's type; DAD returns the operand's (None here).
+    check_str("UnExp.get_type", ue.get_type(),         "I");
     check_vec_sorted("UnExp.used", ue.get_used_vars(), {"v0"});
     check_str("UnExp.__str__",  ue.ToString(),         "(-, VAR_v0)");
 

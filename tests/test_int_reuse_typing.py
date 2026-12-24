@@ -103,7 +103,7 @@ EXPECTED = {
         "return v0;",
     ],
     # NEGATIVE: a `Z` used as a number refuses `boolean`
-    "zArith(Ljava/lang/String;)I": ["int v0 = p3.isEmpty();"],
+    "zArith(Ljava/lang/String;)I": ["int v0 = (p3.isEmpty() ? 1 : 0);"],
     # NEGATIVE: `Z` + `I` with no numeric use, in either path order
     "zMergeEq(Ljava/lang/String;Z)I": ["int v0_0;"],
     "zMergeEqSwap(Ljava/lang/String;Z)I": ["int v0_0;"],
@@ -129,14 +129,14 @@ EXPECTED = {
     # NEGATIVE: a bitwise of constants alone is not boolean-valued
     "constOnly()I": ["return ((0 | 1) | 1);"],
     # NEGATIVE: only 0/1 are booleans; a `2` beside a boolean stays `2`
-    "zAndTwo(Ljava/lang/String;)I": ["return (p1.isEmpty() & 2);"],
+    "zAndTwo(Ljava/lang/String;)I": ["return ((p1.isEmpty() ? 1 : 0) & 2);"],
     # each of twelve `!b` versions of ONE source comes out boolean, whatever
     # order the dataflow visits them in (a version visited before its source
     # was resolved used to be decided `int` for good)
     "manyNot(Ljava/lang/String;)V": ["Boolean.valueOf((v0 ^ true));"] * 12,
     # NEGATIVE (TransitionSet.getOrdering): `b ? 0 : 1` returned as an `int`
-    # is a number, so the `1` stays `1`
-    "ordering(Ljava/lang/String;)I": ["return (p1.isEmpty() ^ 1);"],
+    # is a number: the boolean is converted where it is returned
+    "ordering(Ljava/lang/String;)I": ["return ((p1.isEmpty() ^ true) ? 1 : 0);"],
     # an `if-eqz` on a boolean xor is `!(a ^ b)`, not `(a ^ b) == 0`
     "sameEmpty(Ljava/lang/String;Ljava/lang/String;)I": [
         "if (!(p2.isEmpty() ^ p3.isEmpty())) {",
@@ -172,8 +172,8 @@ EXPECTED = {
     # not in the narrow join (MatcherMatchResult.contains)
     "instZ(Ljava/lang/Object;)I": ["boolean v0_0;", "v0_0 = (p2 instanceof String);"],
     # NEGATIVE: plain moves from an `int` AND a `float` - sources disagree, so
-    # the move-width rule leaves the (stale) `long` rather than pick one
-    "mixW([JII)I": ["long v0_1;", "v0_1 = 3;"],
+    # ART rejects the add that reads it. The constant takes the other's type
+    "mixW([JII)I": ["float v0_1;", "v0_1 = 4.20389539e-45f;"],
     # NEGATIVE (adversarial review): a `Z` and an `I` call result merge to
     # `int` (ART's merge), whichever path comes first - the two are the same
     # bytecode with the branches swapped
@@ -230,7 +230,7 @@ EXPECTED = {
     # NEGATIVE (mutation matrix): the carried constant is still checked
     "parkedTwo(Ljava/lang/String;I[I)Ljava/lang/Boolean;": [
         "int v0 = 2;",
-        "v0 = p3.isEmpty();",
+        "v0 = (p3.isEmpty() ? 1 : 0);",
     ],
     # POSITIVE (mutation matrix): every def a lone-constant move — the
     # parked registers' type is the only hint, and it is used

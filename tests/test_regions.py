@@ -222,7 +222,7 @@ def _parse(lines: list[str], i: int) -> tuple[list[tuple], int, str]:
             out.append(("set", m[1], int(m[2])))
         elif m := re.fullmatch(r"(?:int |boolean )?(?:(\w+) = )?R\.([nt])\(\);", s):
             out.append(("take", m[1], m[2]))
-        elif m := re.fullmatch(r"(?:Throwable )?(\w+) = (\w+);", s):
+        elif m := re.fullmatch(r"(?:Exception |Throwable )?(\w+) = (\w+);", s):
             out.append(("copy", m[1], m[2]))
         elif re.fullmatch(r"([\w.]*(Exception|Throwable)|int) \w+;", s):
             pass  # a declaration
@@ -592,7 +592,8 @@ def test_a_clause_hands_over_what_its_parameter_cannot_hold(texts) -> None:
         "keptAcrossMultiCatch",
         "keptAcrossMultiCatches",
     ):
-        assert "Throwable v1" in texts[name] and "v1 = v1_e;" in texts[name]
+        kept = "Exception" if name == "keptAcrossClauses" else "Throwable"
+        assert f"{kept} v1" in texts[name] and "v1 = v1_e;" in texts[name]
         assert "v1 = v1_e1;" in texts[name]
 
 

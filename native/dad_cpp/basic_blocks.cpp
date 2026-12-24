@@ -568,6 +568,7 @@ BuildNodeFromBlock(const RawBlock& block, Vmap& vmap, RetState& gen_ret,
         auto pit = block.payloads.find(ri.byte_off);
         if (pit != block.payloads.end()) payload = &pit->second;
 
+        gen_ret.At(ri.byte_off, ri.byte_off + ri.length_bytes);
         IRFormPtr ir = DispatchInstruction(ri, vmap, gen_ret, payload,
                                            exception_type);
         if (ir) {

@@ -1136,6 +1136,40 @@ DexItemCodeSource::GetFieldRefTriple(uint16_t dex_id, uint32_t fidx) {
             type_names[f.type_idx]};
 }
 
+// The superclass (empty for java.lang.Object) and direct interfaces a class_def
+// names, in class_def order.
+static void ReadSupertypes(DexItem& item, const dex::ClassDef& cdef,
+                           std::string_view& superclass,
+                           std::vector<std::string_view>& interfaces) {
+    const auto& type_names = item.GetTypeNames();
+    if (cdef.superclass_idx != dex::kNoIndex) {
+        superclass = type_names[cdef.superclass_idx];
+    }
+    if (cdef.interfaces_off != 0) {
+        const auto* type_list =
+            item.GetReader().dataPtr<dex::TypeList>(cdef.interfaces_off);
+        if (type_list != nullptr) {
+            uint32_t n = type_list->size;
+            if (auto* img = item.GetImage()) {  // clamp size to the mmap
+                const auto* img_end =
+                    reinterpret_cast<const uint8_t*>(img->data()) + img->len();
+                const auto* list0 =
+                    reinterpret_cast<const uint8_t*>(type_list->list);
+                size_t maxn = list0 <= img_end
+                                  ? static_cast<size_t>(img_end - list0) /
+                                        sizeof(type_list->list[0])
+                                  : 0;
+                if (n > maxn) n = static_cast<uint32_t>(maxn);
+            }
+            interfaces.reserve(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                interfaces.push_back(
+                    type_names[type_list->list[i].type_idx]);
+            }
+        }
+    }
+}
+
 // DAD: decompile.py:269 DvClass.__init__ — supplies metadata used by
 // get_source() to emit the package / class header / interface list.
 std::optional<dexkit::dad::IDexCodeSource::ClassInfo>
@@ -1155,32 +1189,7 @@ DexItemCodeSource::GetClassInfo(std::string_view class_descriptor) {
     info.dex_id = item->GetDexId();
     info.type_idx = type_idx;
     info.access_flags = cdef.access_flags;
-    if (cdef.superclass_idx != dex::kNoIndex) {
-        info.superclass = type_names[cdef.superclass_idx];
-    }
-    if (cdef.interfaces_off != 0) {
-        const auto* type_list =
-            reader.dataPtr<dex::TypeList>(cdef.interfaces_off);
-        if (type_list != nullptr) {
-            uint32_t n = type_list->size;
-            if (auto* img = item->GetImage()) {  // clamp size to the mmap
-                const auto* img_end =
-                    reinterpret_cast<const uint8_t*>(img->data()) + img->len();
-                const auto* list0 =
-                    reinterpret_cast<const uint8_t*>(type_list->list);
-                size_t maxn = list0 <= img_end
-                                  ? static_cast<size_t>(img_end - list0) /
-                                        sizeof(type_list->list[0])
-                                  : 0;
-                if (n > maxn) n = static_cast<uint32_t>(maxn);
-            }
-            info.interfaces.reserve(n);
-            for (uint32_t i = 0; i < n; ++i) {
-                info.interfaces.push_back(
-                    type_names[type_list->list[i].type_idx]);
-            }
-        }
-    }
+    ReadSupertypes(*item, cdef, info.superclass, info.interfaces);
     // Field ordering: DAD's DvClass emits static fields first, then instance
     // fields, in ClassData declaration order. DexItem's `class_field_ids`
     // doesn't preserve that grouping — re-derive it from ClassData.
@@ -1209,36 +1218,48 @@ DexItemCodeSource::GetClassInfo(std::string_view class_descriptor) {
     return info;
 }
 
-// Sound (partial) dex-hierarchy assignability — see IDexCodeSource::IsAssignable.
-// A bounded BFS up `sub`'s superclass + transitively-implemented interfaces;
-// returns true on the first match, false when `sub`'s chain is exhausted or exits
-// the loaded dex (a framework ancestor we cannot see). Never a false positive.
-bool DexItemCodeSource::IsAssignable(std::string_view sub,
-                                     std::string_view super) {
-    if (sub == super) return true;
-    if (sub.empty() || super.empty()) return false;
-    const bool sub_ref = sub.front() == 'L' || sub.front() == '[';
-    if (!sub_ref) return false;                         // primitives: exact only
-    if (super == "Ljava/lang/Object;") return true;     // any reference <: Object
-    if (sub.front() == '[') return false;               // arrays: no covariance
-    std::unordered_set<std::string> seen;
-    std::vector<std::string> stack{std::string(sub)};
-    while (!stack.empty()) {
-        std::string cur = std::move(stack.back());
-        stack.pop_back();
-        if (!seen.insert(cur).second) continue;
-        auto info = GetClassInfo(cur);
-        if (!info) continue;      // not in the loaded dex — cannot traverse
-        if (!info->superclass.empty()) {
-            if (info->superclass == super) return true;
-            stack.emplace_back(info->superclass);
-        }
-        for (auto iface : info->interfaces) {
-            if (iface == super) return true;
-            stack.emplace_back(iface);
+namespace {
+
+struct SdkSupers {
+    std::string_view desc;
+    std::string_view supers;  // the superclass, then the interfaces, concatenated
+};
+// Sorted by descriptor (the generator sorts).
+constexpr SdkSupers kSdkHierarchy[] = {
+#include "sdk_hierarchy.inc"
+};
+
+}  // namespace
+
+// See IDexCodeSource::DirectSupertypes. The loaded dex answers first, as every
+// descriptor-keyed lookup does; the SDK catalog answers for the framework.
+std::optional<std::vector<std::string>>
+DexItemCodeSource::DirectSupertypes(std::string_view desc) {
+    auto [item, type_idx] = core_.GetClassDeclaredPair(desc);
+    if (item != nullptr) {
+        const uint32_t def = item->GetTypeDefIdx(type_idx);
+        const auto class_defs = item->GetReader().ClassDefs();
+        if (def != dex::kNoIndex && def < class_defs.size()) {
+            std::string_view superclass;
+            std::vector<std::string_view> interfaces;
+            ReadSupertypes(*item, class_defs[def], superclass, interfaces);
+            std::vector<std::string> out;
+            if (!superclass.empty()) out.emplace_back(superclass);
+            out.insert(out.end(), interfaces.begin(), interfaces.end());
+            return out;
         }
     }
-    return false;
+    const auto* it = std::lower_bound(
+        std::begin(kSdkHierarchy), std::end(kSdkHierarchy), desc,
+        [](const SdkSupers& m, std::string_view k) { return m.desc < k; });
+    if (it == std::end(kSdkHierarchy) || it->desc != desc) return std::nullopt;
+    std::vector<std::string> out;
+    for (std::string_view rest = it->supers; !rest.empty();) {
+        const size_t n = rest.find(';') + 1;
+        out.emplace_back(rest.substr(0, n));
+        rest.remove_prefix(n);
+    }
+    return out;
 }
 
 // dexllm#125 — see IDexCodeSource::IsStableFinalField. Answered from a per-class

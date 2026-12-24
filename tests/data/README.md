@@ -749,4 +749,35 @@ slicer's table says can throw, alone in a try. The invokes, the `-quick` opcodes
 and the four neither emitter writes (`monitor-enter`/`-exit`, `const-method-handle`,
 `const-method-type`) are left out. Read by `tests/test_throw_in_try.py`.
 
+`bool-int.dex` (md5 `fd7d1112c035838b89f0ad334b2d7843`), `cmp-value.dex` (md5
+`63f12c00d1b6223a7de5e21798263269`) and `register-reuse.dex` (md5
+`21d411019a06e1bb90ba9eb106fd6901`) are the `.smali` files of the same
+names, assembled with `smali a -a 26`. The first puts a boolean at every position
+that takes a number and the reverse; the second reads `cmp-*` results as numbers;
+the third writes a register a parameter or another variable had, reads it through
+copies, or never reads it. Read by `tests/test_boolean_ints.py`,
+`tests/test_compare_values.py` and `tests/test_register_reuse.py`.
+
+`typing-edges.dex` (md5 `0b75c2dcf9f0b9b9aa148df51acda1a2`) is
+`typing-edges.smali`, assembled the same way: bodies whose types the bytecode
+barely states -- a boolean and a number in one position, a register reused at
+another type (`this` and parameters among them), arrays of arrays, a variable
+that only ever holds null, classes nobody declares
+(`LUnk1;`, `LUnk2;`, `LUnkEx;`, and the helpers of `LEdges;` itself). Read by
+`tests/test_typing_edges.py`, which also compares the conversions in the text of
+these five dexes with the ones in the AST.
+
+`class-cycle.dex` (md5 `64134e5d5b76df5cd1f9ad3bede18131`) is `class-cycle.smali` with
+`class-cycle-b.smali`: two classes that extend one another, which the verifier
+accepts. Read by `tests/test_typing_edges.py`.
+
+`class-orphan.dex` (md5 `e46ea470a89abac60d20072f5d04053d`) is `class-orphan.smali`:
+a class whose superclass the dex does not declare. Read by `tests/test_typing_edges.py`.
+
+`reference-join.dex` (md5 `6dfdd72b9b7d3389fec80e4655d15d99`) is
+`reference-join.java` compiled with `javac --release 8 -g:none` and
+`d8 --release --min-api 26` (build-tools 36.0.0). Each method lets values of
+different classes, of the app or of the platform, meet in one variable. Read by
+`tests/test_reference_join.py`.
+
 The fixture is part of this project and carries this project's licence.

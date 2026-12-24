@@ -34,7 +34,8 @@ int main() {
     Vmap vmC; check_str("MulLong",  MulLong ("v0","v1","v2",vmC)->ToString(), "ASSIGN(VAR_v0, (* VAR_v1 VAR_v2))");
     Vmap vmD; check_str("DivDouble",DivDouble("v0","v1","v2",vmD)->ToString(),"ASSIGN(VAR_v0, (/ VAR_v1 VAR_v2))");
     Vmap vmE; check_str("ShlInt",   ShlInt  ("v0","v1","v2",vmE)->ToString(), "ASSIGN(VAR_v0, (<< VAR_v1 VAR_v2))");
-    Vmap vmF; check_str("UShrInt",  UShrInt ("v0","v1","v2",vmF)->ToString(), "ASSIGN(VAR_v0, (>> VAR_v1 VAR_v2))");
+    // Beyond-DAD: DAD has no unsigned shift (`>>` for all five opcodes).
+    Vmap vmF; check_str("UShrInt",  UShrInt ("v0","v1","v2",vmF)->ToString(), "ASSIGN(VAR_v0, (>>> VAR_v1 VAR_v2))");
     Vmap vmG; check_str("OrLong",   OrLong  ("v0","v1","v2",vmG)->ToString(), "ASSIGN(VAR_v0, (| VAR_v1 VAR_v2))");
 
     // 2-addr (sample)

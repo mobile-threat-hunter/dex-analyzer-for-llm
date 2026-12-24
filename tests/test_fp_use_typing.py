@@ -80,7 +80,12 @@ POSITIVE = {
     # a float moved into a register DAD leaves unsplit (a `float[]` on the
     # other path) that is used as a reference: a REFERENCE use behind a move
     # must not travel back and block the float source
-    "refBehindMove(I)V": ["float v0 = 1f;", "v0 = 2f;", "FpReuse.sinkF(v0);"],
+    "refBehindMove(I)V": [
+        "float v0 = 1f;",
+        "v0 = 2f;",
+        "float[] v1;",
+        "FpReuse.sinkF(v0);",
+    ],
     # a destination with no use at all (DCE runs after this pass) is ADOPTED
     # forward instead of dropping its float source
     "deadCarrier(I)F": ["float v0 = 1f;", "v0 = 2f;"],
@@ -126,7 +131,10 @@ NEGATIVE = {
         "v0 = v1;",
     ],
     # a cmp RESULT is an int although its IR node carries the operand width
-    "cmpAsF(FFI)F": ["int v0 = p1 cmp p2;", "v0 = 1065353216;"],
+    "cmpAsF(FFI)F": [
+        "int v0 = (p1 > p2 ? 1 : (p1 == p2 ? 0 : -1));",
+        "v0 = 1065353216;",
+    ],
     # constructed by a DELTA review against the responses above. A source
     # moved into a destination that stays non-float must stay `int` too (the
     # forward half of the move rule), a 0 is also `null`, and a plain move into

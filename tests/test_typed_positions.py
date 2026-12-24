@@ -413,7 +413,7 @@ def test_both_emitters_read_the_one_definition():
     from test_arg_opcode_coverage import _strip_comments
 
     for f, helper in (
-        ("native/dad_cpp/writer.cpp", "emit_const_at"),
+        ("native/dad_cpp/writer.cpp", "emit_at"),
         ("native/dad_cpp/dast.cpp", "visit_const_at"),
     ):
         src = _strip_comments((ROOT / f).read_text())

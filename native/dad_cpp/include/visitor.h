@@ -88,7 +88,8 @@ public:
     virtual void visit_move_result(IRForm* /*lhs*/, IRForm* /*rhs*/) {}
     virtual void visit_astore(IRForm* /*array*/, IRForm* /*index*/,
                               IRForm* /*rhs*/,
-                              std::string_view /*kind*/ = {})        {}
+                              std::string_view /*kind*/ = {},
+                              std::string_view /*array_use*/ = {})   {}
     virtual void visit_put_static(std::string_view /*cls*/,
                                   std::string_view /*name*/,
                                   std::string_view /*ftype*/,
@@ -115,8 +116,10 @@ public:
     virtual void visit_switch(IRForm* /*arg*/)                      {}
     virtual void visit_check_cast(IRForm* /*arg*/,
                                   std::string_view /*atype*/)        {}
-    virtual void visit_aload(IRForm* /*array*/, IRForm* /*index*/)  {}
-    virtual void visit_alength(IRForm* /*array*/)                   {}
+    virtual void visit_aload(IRForm* /*array*/, IRForm* /*index*/,
+                             std::string_view /*array_use*/ = {})    {}
+    virtual void visit_alength(IRForm* /*array*/,
+                               std::string_view /*array_use*/ = {})  {}
     virtual void visit_new_array(std::string_view /*atype*/,
                                  IRForm* /*size*/)                   {}
     // DAD: visit_filled_new_array(atype, size, args)

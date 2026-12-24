@@ -527,8 +527,9 @@ static int DirectRefs(const IRForm* e, const std::string& vid) {
                (inv->base() == vid ? 1 : 0);
     if (auto* fa = dynamic_cast<const FilledArrayExpression*>(e))
         return static_cast<int>(std::count(fa->args().begin(), fa->args().end(), vid));
-    if (auto* be = dynamic_cast<const BinaryExpression*>(e))
+    if (auto* be = dynamic_cast<const BinaryExpression*>(e)) {
         return (be->arg1_id() == vid ? 1 : 0) + (be->arg2_id() == vid ? 1 : 0);
+    }
     if (auto* ce = dynamic_cast<const ConditionalExpression*>(e))
         return (ce->arg1_id() == vid ? 1 : 0) + (ce->arg2_id() == vid ? 1 : 0);
     if (auto* as = dynamic_cast<const ArrayStoreInstruction*>(e))
@@ -558,6 +559,23 @@ static int UseCount(const IRFormPtr& ins, const std::string& vid) {
         else n += SubtreeUses(r.get(), vid, 1);
     }
     return n;
+}
+
+// Beyond-DAD (dexllm#95): does `e` read `vid` as an operand of a `cmp-*` whose
+// value is used? Such a compare is written `a > b ? 1 : (a == b ? 0 : -1)`, each
+// operand twice. One that an `if` tests is written `a < b`.
+static bool ReadByComparedValue(const IRForm* e, const std::string& vid,
+                                bool tested = false, int depth = 0) {
+    if (!e || depth > 256) return false;
+    auto* cmp = dynamic_cast<const BinaryCompExpression*>(e);
+    if (cmp && !tested && (cmp->arg1_id() == vid || cmp->arg2_id() == vid))
+        return true;
+    const bool is_test = dynamic_cast<const ConditionalZExpression*>(e);
+    for (const auto& [_, child] : e->var_map)
+        if (child && child.get() != e && !child->is_ident() &&
+            ReadByComparedValue(child.get(), vid, is_test, depth + 1))
+            return true;
+    return false;
 }
 
 // Beyond-DAD (dexllm#123): does the expression tree read a static field?
@@ -910,6 +928,14 @@ void RegisterPropagation(Graph& graph, ChainMap& du, ChainMap& ud,
                     auto rhs_vec = orig_ins->get_rhs();
                     IRFormPtr rhs = rhs_vec.empty() ? nullptr : rhs_vec[0];
                     const bool rhs_is_const = rhs && rhs->is_const();
+                    // Beyond-DAD (dexllm#95): a computation is not written twice.
+                    if (rhs && !rhs->is_ident() &&
+                        !dynamic_cast<const Constant*>(rhs.get())) {
+                        const auto reader = ins->get_rhs();
+                        if (ReadByComparedValue(
+                                reader.empty() ? ins.get() : reader[0].get(), var))
+                            continue;
+                    }
                     if (rhs_is_const) {
                         // Beyond-DAD: a parameter, or a cast of one, counts as
                         // a constant, but its register can be written again.
@@ -1190,18 +1216,14 @@ static void FixAllocationResultTypes(Graph& graph) {
             // DIFFERENT reference — a conflation artifact (e.g. `Throwable` from a
             // reused catch slot). Multi-def is excluded: a conflated int/ref
             // register genuinely typed as a supertype merge must keep its type
-            // (PR#7 regression lesson). The ref-override also EXCLUDES a ThisParam
-            // lhs: a `super()`/`this()` via invoke-direct/range keeps returned=base
-            // (no ThisParam guard in InvokeDirectRange, unlike InvokeDirect), so
-            // the <init> result can be `this` with cls() = the SUPERCLASS —
-            // re-typing it would corrupt `this` and flip the writer's super-vs-this
-            // detection. `this` is never a mistyped allocation result, so a
-            // structural exclusion is free (review-hardening; the multi_def guard
-            // happened to block the in-corpus cases but that is data-dependent).
+            // (PR#7 regression lesson). A parameter, `this` among them, keeps the
+            // type it is declared with: the allocation is a second value beside
+            // the incoming one, and MaterializeReferenceParams makes a local of
+            // the two when the declared type does not take it (dexllm#136).
             const bool fix =
-                !is_ref(cur) ||
-                (authoritative && cur != bt && !multi_def.count(*lid) &&
-                 !dynamic_cast<ThisParam*>(it->second.get()));
+                !dynamic_cast<Param*>(it->second.get()) &&
+                (!is_ref(cur) ||
+                 (authoritative && cur != bt && !multi_def.count(*lid)));
             if (fix) it->second->set_type(bt);
         }
     }
@@ -2663,6 +2685,11 @@ static void InferCascadeTypes(
             // out (same documented precedent as the other use-corroborated
             // re-types).
             retypes.emplace_back(vit->second.get(), ref_use_type(vid));
+        } else if (cur == "Z" && dynamic_cast<Param*>(vit->second.get()) &&
+                   component_ok(vid)) {
+            // A boolean parameter the method writes is boolean already; what is
+            // moved into it is not yet.
+            z_seeds.push_back(vid);
         } else if (cur_prim && cur != "Z" && is_narrow_int(cur) &&
                    bool_use_vids.count(vid) &&
                    !numeric_use(vid) &&
@@ -3141,34 +3168,6 @@ static void InferCascadeTypes(
             if (w == "C") return v >= 0 && v <= 65535;
             return true;
         };
-        // A PARAMETER version with no def in the method IS the incoming
-        // argument, so its type is the DECLARED one. A write to the same
-        // register later in the method corrupts the shared Variable's type
-        // before SplitVariables copies it into the parameter version
-        // (`directMeasure(boolean p12)` with `and-int/2addr v12, v0` read
-        // `p12` as `int`, and `(p12 & 1)` could not be a boolean expression).
-        // Restored here for the narrow integrals this pass decides; the other
-        // widths are not this pass's business.
-        for (NodeBase* n : graph.nodes) {
-            auto* bb = dynamic_cast<BasicBlock*>(n);
-            if (!bb) continue;
-            for (auto& ins : bb->get_ins()) {
-                if (!ins) continue;
-                std::vector<IRForm*> forms{ins.get()};
-                auto rhs = ins->get_rhs();
-                if (!rhs.empty() && rhs[0]) forms.push_back(rhs[0].get());
-                for (IRForm* f : forms)
-                    for (auto& [id, v] : f->var_map) {
-                        auto* pv = dynamic_cast<Param*>(v.get());
-                        if (!pv || dynamic_cast<ThisParam*>(pv) || defs_of.count(id))
-                            continue;
-                        auto dp = declared_params.find(id);
-                        if (dp != declared_params.end() && is_nint(dp->second) &&
-                            is_nint(pv->get_type()) && pv->get_type() != dp->second)
-                            pv->set_type(dp->second);
-                    }
-            }
-        }
         // One input to a version: a typed producer, a constant, a source
         // version (a move), or a bitwise def over several of those.
         struct In {
@@ -3240,7 +3239,10 @@ static void InferCascadeTypes(
                     ok = is_nint(c->get_type());
                     if (ok) in.consts.push_back(c->get_int_value());
                 } else if (rf->is_ident()) {
-                    ok = false;
+                    // MaterializeNarrowParams made this an `int`, as the parameter
+                    // is too narrow for it.
+                    ok = dynamic_cast<Param*>(rf) && operand(in, rf, rf->Vid());
+                    if (ok) in.type = "I";
                 } else {
                     in.type = rf->get_type();
                     ok = is_nint(in.type);
@@ -3312,6 +3314,56 @@ static void InferCascadeTypes(
                 graph.get_ins_from_loc(it->second[0])->get_rhs()[0].get());
             return c->get_int_value();
         };
+        // dexllm#100 — a bitwise operand and a side of `==` / `!=` rule `Z` out
+        // when the OTHER side is a number whatever this pass decides: a
+        // non-boolean parameter, a constant other than 0/1, or a version one
+        // of whose own producers is a number. Fixed before the dataflow
+        // starts, so the transfer stays monotone.
+        auto numeric = [&](IRForm* f, const std::string& id, IRForm* ins) {
+            if (!f) return false;
+            if (auto* c = dynamic_cast<Constant*>(f))
+                return is_nint(c->get_type()) && !fits("Z", c->get_int_value());
+            if (dynamic_cast<Param*>(f)) {
+                auto dp = declared_params.find(id);
+                return dp != declared_params.end() && is_nint(dp->second) &&
+                       dp->second != "Z";
+            }
+            if (auto c = lone_const_value(id, ins)) return !fits("Z", *c);
+            auto nd = nodes.find(id);
+            if (nd == nodes.end() || nd->second.foreign) return false;
+            for (const In& in : nd->second.ins) {
+                if (!in.type.empty() && in.type != "Z" && !in.bitwise) return true;
+                if (!in.bitwise)
+                    for (int64_t c : in.consts)
+                        if (!fits("Z", c)) return true;
+            }
+            return false;
+        };
+        for (NodeBase* n : graph.nodes) {
+            for (auto& [loc, ins] : LocWithIns(n)) {
+                if (!ins) continue;
+                std::vector<IRForm*> forms{ins.get()};
+                auto rhs = ins->get_rhs();
+                if (!rhs.empty() && rhs[0]) forms.push_back(rhs[0].get());
+                for (IRForm* f : forms) {
+                    std::string op, x, y;
+                    if (auto* be = dynamic_cast<BinaryExpression*>(f)) {
+                        op = be->op(), x = be->arg1_id(), y = be->arg2_id();
+                    } else if (auto* ce = dynamic_cast<ConditionalExpression*>(f)) {
+                        op = ce->op(), x = ce->arg1_id(), y = ce->arg2_id();
+                    }
+                    if (!is_bitwise(op) && op != "==" && op != "!=") continue;
+                    auto side = [&](const std::string& id) -> IRForm* {
+                        auto it = f->var_map.find(id);
+                        return it == f->var_map.end() ? nullptr : it->second.get();
+                    };
+                    const bool nx = numeric(side(x), x, ins.get());
+                    const bool ny = numeric(side(y), y, ins.get());
+                    if (ny && !x.empty()) z_pos[x].push_back(ins.get());
+                    if (nx && !y.empty()) z_pos[y].push_back(ins.get());
+                }
+            }
+        }
         auto z_forbidden = [&](const std::string& vid) {
             auto it = z_pos.find(vid);
             if (it == z_pos.end()) return false;
@@ -3393,10 +3445,10 @@ static void InferCascadeTypes(
                     std::string it = in.type;
                     std::vector<int64_t> lone;
                     for (const std::string& sv : in.srcs) {
-                        if (!in.bitwise && decides)
+                        if (!in.bitwise)
                             if (auto c = lone_const_value(sv, in.at)) {
                                 lone.push_back(*c);
-                                continue;
+                                if (decides) continue;
                             }
                         if (bad.count(sv)) { taint = true; break; }
                         it = join(it, ty[sv]);   // ⊥ (empty) is neutral
@@ -3475,13 +3527,35 @@ static void InferCascadeTypes(
                         if (!lone_const_at(u, ins.get())) ++uses[u];
                 }
             }
+            // a version only moves into dead versions read is dead itself: the
+            // dead-code pass has yet to run, and such a destination has no type
+            // to agree on (dexllm#104)
+            std::unordered_set<std::string> dead;
+            {
+                auto live = uses;
+                std::vector<std::string> work;
+                for (const std::string& vid : order)
+                    if (live[vid] == 0) work.push_back(vid);
+                while (!work.empty()) {
+                    const std::string vid = work.back();
+                    work.pop_back();
+                    if (!dead.insert(vid).second) continue;
+                    for (const In& in : nodes[vid].ins)
+                        for (const std::string& sv : in.srcs)
+                            if (!lone_const_at(sv, in.at) && --live[sv] == 0)
+                                work.push_back(sv);
+                }
+            }
             // where the source's value is a lone constant the move renders as
             // the literal (`move v0, v4` right after `const/4 v4, 0`), so that
             // destination's type is no claim on the source either
             std::unordered_map<std::string, std::vector<std::string>> into, from;
             for (const std::string& vid : order)
                 for (const In& in : nodes[vid].ins)
-                    if (!in.bitwise)
+                    if (dead.count(vid)) {
+                        for (const std::string& sv : in.srcs)
+                            if (!lone_const_at(sv, in.at)) --uses[sv];
+                    } else if (!in.bitwise)
                         for (const std::string& sv : in.srcs)
                             if (!lone_const_at(sv, in.at)) {
                                 into[sv].push_back(vid);
@@ -3813,6 +3887,20 @@ void FixInitResultTypes(
     InferCascadeTypes(graph, ret_type, declared_params, ud);  // §2/§3 + use-bound
 }
 
+// Beyond-DAD: a block before the entry for the copies of parameters and of
+// `this`. The entry itself may be a loop header or stand in a `try`, and such a
+// copy is neither repeated nor tried.
+static BasicBlock* PrependEntry(Graph& graph) {
+    NodeBase* entry = graph.entry;
+    auto* pre = graph.MakeNode<StatementBlock>(entry->name + "-params",
+                                               std::vector<IRFormPtr>{});
+    pre->type.set_is_stmt(true);
+    graph.add_edge(pre, entry);
+    graph.entry = pre;
+    graph.compute_rpo();
+    return pre;
+}
+
 // Beyond-DAD: see dataflow.h. Materialise a reused receiver register as a local.
 bool MaterializeReusedThis(Graph& graph,
                            std::unordered_map<int, IRFormPtr>& lvars,
@@ -3843,9 +3931,6 @@ bool MaterializeReusedThis(Graph& graph,
 
     // ---- PHASE A: validate (NO mutation). Bail cleanly on any disqualifier so
     // the graph is never left half-rewritten. ------------------------------
-    auto* entry_bb = dynamic_cast<BasicBlock*>(graph.entry);
-    if (!entry_bb) return false;
-
     // The anchor is the single reference type a TYPED SINK pins the receiver's
     // value to: a `return this` (return type) or a reference arg `m(…, this, …)`
     // (the parameter type). Two differing sinks → bail (no common bound without a
@@ -4098,8 +4183,8 @@ bool MaterializeReusedThis(Graph& graph,
         }
     }
 
-    // Inject `vX = this` at the entry block head — the sole remaining `this`. vX
-    // is undeclared and its def now dominates every use from the entry, so
+    // Inject `vX = this` in a block before the entry — the sole remaining `this`.
+    // vX is undeclared and its def now dominates every use from the entry, so
     // PlaceDeclarations lets this copy double as the inline declaration
     // (`<Ret> vX = this;`); DCE drops it when the receiver value is never read.
     // The receiver ThisParam type was CORRUPTED during Construct (each `this = X`
@@ -4113,11 +4198,206 @@ bool MaterializeReusedThis(Graph& graph,
     // then placed at its allocation def(s) by PlaceDeclarations.
     if (!def_anchor) {
         this_param->set_type(cls_name);
-        entry_bb->ins.insert(entry_bb->ins.begin(),
-                             std::make_shared<AssignExpression>(vX, this_param));
+        PrependEntry(graph)->ins.push_back(
+            std::make_shared<AssignExpression>(vX, this_param));
         vX->set_type(anchor);
     }
     return true;
+}
+
+// A call to `super(...)` or `this(...)`, which Java wants first in a constructor,
+// and what runs after it alone. No `block` when the two cannot be told apart.
+struct ConstructorCall {
+    BasicBlock* block = nullptr;
+    size_t index = 0;
+    std::unordered_set<NodeBase*> after;
+};
+
+// Is `vid` the receiver of the constructor at `ins[i]` of `block`, on every path? d8
+// moves it to a low register when there are many.
+static bool HoldsThis(const Graph& graph, BasicBlock* block, size_t i, std::string vid) {
+    std::set<std::pair<NodeBase*, std::string>> seen;
+    std::vector<std::tuple<NodeBase*, size_t, std::string>> work{{block, i, vid}};
+    while (!work.empty()) {
+        auto [n, end, id] = std::move(work.back());
+        work.pop_back();
+        const auto* bb = dynamic_cast<BasicBlock*>(n);
+        bool done = false;
+        for (size_t k = bb ? std::min(end, bb->ins.size()) : 0; k-- > 0 && !done;) {
+            if (GetLhsKey(bb->ins[k]) != id) continue;
+            const auto rhs = bb->ins[k]->get_rhs();
+            if (rhs.empty() || !rhs[0] || !rhs[0]->is_ident()) return false;
+            done = dynamic_cast<ThisParam*>(rhs[0].get()) != nullptr;
+            id = rhs[0]->Vid();
+        }
+        if (done) continue;
+        const auto preds = graph.all_preds(n);
+        if (n == graph.entry || preds.empty()) return false;
+        for (NodeBase* p : preds)
+            if (seen.emplace(p, id).second) work.emplace_back(p, SIZE_MAX, id);
+    }
+    return true;
+}
+
+static ConstructorCall FindConstructorCall(Graph& graph) {
+    ConstructorCall call;
+    for (NodeBase* n : graph.rpo) {
+        auto* bb = dynamic_cast<BasicBlock*>(n);
+        for (size_t i = 0; bb && i < bb->ins.size(); ++i) {
+            const auto rhs = bb->ins[i] ? bb->ins[i]->get_rhs() : std::vector<IRFormPtr>{};
+            const auto* inv =
+                rhs.empty() ? nullptr : dynamic_cast<InvokeInstruction*>(rhs[0].get());
+            if (call.block || !inv || inv->name() != "<init>") continue;
+            const auto base = inv->var_map.find(inv->base());
+            if (base == inv->var_map.end() ||
+                (!dynamic_cast<ThisParam*>(base->second.get()) &&
+                 !HoldsThis(graph, bb, i, base->first)))
+                continue;
+            call.block = bb;
+            call.index = i;
+        }
+    }
+    if (!call.block || graph.all_sucs(call.block).size() != graph.sucs(call.block).size())
+        return {};
+    auto reach = [&](std::vector<NodeBase*> work, std::unordered_set<NodeBase*>& seen) {
+        while (!work.empty()) {
+            NodeBase* n = work.back();
+            work.pop_back();
+            if (!seen.insert(n).second || n == call.block) continue;
+            for (NodeBase* s : graph.all_sucs(n)) work.push_back(s);
+        }
+    };
+    reach(graph.sucs(call.block), call.after);
+    std::unordered_set<NodeBase*> before;
+    reach({graph.entry}, before);
+    if (call.after.count(call.block) ||
+        std::any_of(before.begin(), before.end(), [&](NodeBase* n) {
+            return n != call.block && call.after.count(n);
+        }))
+        return {};
+    return call;
+}
+
+// Beyond-DAD: see dataflow.h.
+void MaterializeParams(Graph& graph, std::unordered_map<int, IRFormPtr>& lvars,
+                       std::vector<std::pair<int, std::string>> wide) {
+    if (wide.empty()) return;
+    std::sort(wide.begin(), wide.end());
+    int fresh = 0;
+    for (const auto& [reg, _] : lvars) fresh = std::max(fresh, reg + 1);
+    const ConstructorCall call = FindConstructorCall(graph);
+    BasicBlock* pre = nullptr;
+    std::vector<IRFormPtr> after_call;
+    for (const auto& [reg, type] : wide) {
+        const IRFormPtr param = lvars[reg];
+        const std::string vid = "v" + std::to_string(reg);
+        auto local = std::make_shared<Variable>("v" + std::to_string(fresh));
+        local->set_type(type);
+        lvars[fresh++] = local;
+        std::vector<IRFormPtr> first, rest;  // up to the call, and after it
+        for (NodeBase* n : graph.rpo) {
+            size_t i = 0;
+            for (const auto& [_, ins] : LocWithIns(n)) {
+                const bool after =
+                    n == call.block ? i > call.index : call.after.count(n) != 0;
+                ++i;
+                if (ins) (after ? rest : first).push_back(ins);
+            }
+        }
+        const bool delayed =
+            call.block && std::none_of(first.begin(), first.end(), [&](const IRFormPtr& f) {
+                return GetLhsKey(f) == vid;
+            });
+        if (!delayed) rest.insert(rest.end(), first.begin(), first.end());
+        for (const IRFormPtr& ins : rest) {
+            if (GetLhsKey(ins) == vid) ins->replace_lhs(local);
+            const auto used = ins->get_used_vars();
+            if (std::find(used.begin(), used.end(), vid) != used.end())
+                ins->replace_var(vid, local);
+        }
+        if (!delayed && !pre) pre = PrependEntry(graph);
+        (delayed ? after_call : pre->ins)
+            .push_back(std::make_shared<AssignExpression>(local, param));
+        local->set_type(type);
+    }
+    if (!after_call.empty())
+        call.block->ins.insert(call.block->ins.begin() + call.index + 1,
+                               after_call.begin(), after_call.end());
+}
+
+// Beyond-DAD: see dataflow.h.
+bool MaterializeNarrowParams(
+    Graph& graph, std::unordered_map<int, IRFormPtr>& lvars,
+    const std::unordered_map<std::string, std::string>& declared_params) {
+    if (!graph.entry) return false;
+    std::unordered_map<std::string, std::vector<const IRForm*>> defs;
+    for (NodeBase* n : graph.rpo)
+        for (const auto& [_, ins] : LocWithIns(n)) {
+            const auto id = ins ? ins->GetLhsId() : std::nullopt;
+            if (!id) continue;
+            const auto rhs = ins->get_rhs();
+            const auto* mv = dynamic_cast<const MoveExpression*>(ins.get());
+            const bool ref = rhs.empty() || (mv && mv->move_kind() == MoveKind::Object);
+            defs[*id].push_back(ref ? nullptr : rhs[0].get());
+        }
+    auto is_int = [](const std::string& t) {
+        return t == "I" || t == "Z" || t == "B" || t == "S" || t == "C";
+    };
+    // Does a value of type `t` hold every value of type `v`?
+    auto holds = [](const std::string& t, const std::string& v) {
+        return v == t || v == "Z" || t == "I" || (t == "S" && v == "B");
+    };
+    auto holds_const = [](const std::string& t, int64_t v) {
+        if (t == "Z") return v == 0 || v == 1;
+        if (t == "B") return v >= -128 && v <= 127;
+        if (t == "S") return v >= -32768 && v <= 32767;
+        return t == "I" || (v >= 0 && v <= 65535);
+    };
+    // Can every value `root` is given be a `t`? A copy is asked what it copies; one
+    // that leads back here adds nothing.
+    auto fits = [&](const std::string& root, const std::string& t) {
+        bool ok = true;
+        std::set<std::string> seen{root};
+        std::vector<std::string> work{root};
+        std::function<void(const IRForm*)> value = [&](const IRForm* f) {
+            if (!f || !is_int(f->get_type())) {
+                return;  // merged with something else, not widened
+            } else if (auto* c = dynamic_cast<const Constant*>(f)) {
+                if (!holds_const(t, c->get_int_value())) ok = false;
+            } else if (f->is_ident()) {
+                if (seen.insert(f->Vid()).second) work.push_back(f->Vid());
+            } else if (auto* be = dynamic_cast<const BinaryExpression*>(f);
+                       be && (be->op() == "&" || be->op() == "|" || be->op() == "^")) {
+                for (const auto& arg : {be->arg1_id(), be->arg2_id()}) {
+                    auto it = be->var_map.find(arg);
+                    value(it == be->var_map.end() ? nullptr : it->second.get());
+                }
+            } else if (!holds(t, f->get_type())) {
+                ok = false;
+            }
+        };
+        while (!work.empty()) {
+            const std::string id = work.back();
+            work.pop_back();
+            if (auto dp = declared_params.find(id); dp != declared_params.end())
+                ok = ok && holds(t, dp->second);
+            if (auto it = defs.find(id); it != defs.end())
+                for (const IRForm* f : it->second) value(f);
+        }
+        return ok;
+    };
+    std::vector<std::pair<int, std::string>> wide;
+    for (const auto& [reg, var] : lvars) {
+        const std::string vid = "v" + std::to_string(reg);
+        const auto dp = declared_params.find(vid);
+        if (dp == declared_params.end() || dp->second == "I" ||
+            !is_int(dp->second) || !defs.count(vid) ||
+            !dynamic_cast<Param*>(var.get()))
+            continue;
+        if (!fits(vid, dp->second)) wide.emplace_back(reg, "I");
+    }
+    MaterializeParams(graph, lvars, wide);
+    return !wide.empty();
 }
 
 // =============================================================================
@@ -4347,122 +4627,94 @@ static void MarkReassignedCatch(Graph& graph, const Defs& defs) {
         for (auto* me : mes) me->reassigned = true;
 }
 
-// Beyond-DAD (dexllm#133): a version that only COPIES a catch variable takes
-// the handler type. dexllm#130 types a version whose def IS a move-exception;
-// a `move-object vD, vS` whose source holds the exception was typed by the
-// move-source rule above, which reads vS's SHARED type -- its last write
-// anywhere in the method -- so `move-exception v0; move-object v11, v0;
-// move-object v0, v11` declared the copy `JobSupport v0_5 = v0_4` (the type
-// v11 holds elsewhere). Runs after every version is renamed, so `ud` is keyed
-// by final ids.
-//
-// Each def gets a value in a three-level lattice -- nothing < a handler type <
-// refused: a move-exception gives its handler type (a non-reference one, a
-// crafted `.catch I`, refuses -- dexllm#130's split path ignores one), the null
-// constant gives nothing, a `move-object` takes the join of the defs that reach
-// its source, and anything else (a parameter, a call, a String, a nonzero int)
-// refuses. Two DIFFERENT handler types refuse too: their least common
-// supertype needs the class hierarchy, and Throwable is not it --
-// `catch (FileNotFoundException e) { x = e; } catch (IOException e) { x = e; }
-// logio(x)` would be declared `Throwable x` and stop compiling. Only
-// `move-object` is followed: in verified Dalvik a plain or wide move cannot
-// carry a reference. The values are the least fixpoint, solved by a worklist,
-// so a back edge contributes what is known of it. A def's value changes at
-// most twice, and each change recomputes its dependents (each costs its own
-// fan-in), where a walk per version re-walked every path of a move diamond
-// (exponential on a crafted ladder) and every prefix of a move chain
-// (quadratic). A version is retyped only when EVERY def is a copy,
-// a move-exception or the null constant, at least one is a copy, and the join
-// is a handler type; a parameter keeps its declared type.
-static void TypeCatchCopies(Graph& graph, const ChainMap& ud) {
-    struct Val {
-        int level = 0;  // 0 nothing, 1 a handler type (`t`), 2 refused
-        std::string t;
-    };
-    auto join = [](Val& acc, const Val& v) {
-        if (v.level == 0 || acc.level == 2) return;
-        if (v.level == 2 || acc.level == 0) { acc = v; return; }
-        if (acc.t != v.t) acc = Val{2, {}};
-    };
-    auto copy_of = [](const IRFormPtr& in) -> const MoveExpression* {
-        const auto* mv = dynamic_cast<const MoveExpression*>(in.get());
-        if (!mv || dynamic_cast<const MoveResultExpression*>(in.get()) ||
-            mv->move_kind() != MoveKind::Object)
-            return nullptr;
-        return mv;
-    };
-    auto null_const = [](const IRFormPtr& in) {
-        if (dynamic_cast<const MoveExpression*>(in.get())) return false;
-        auto r = in->get_rhs();
-        const auto* c = r.empty() ? nullptr : dynamic_cast<Constant*>(r[0].get());
-        return c && c->get_int_value() == 0 &&
-               (c->get_type().empty() || c->get_type().front() != 'L');
-    };
-    const Val refused{2, {}};
-
-    std::map<std::string, std::vector<int>> defs_of;
-    std::unordered_map<int, Val> val;
-    // copy loc -> the defs reaching its source (empty: refused)
-    std::unordered_map<int, std::vector<int>> srcs;
-    std::unordered_map<int, std::vector<int>> dependents;
-    std::deque<int> work;
-    std::vector<int> locs_all;
-    for (const auto& [loc, in] : graph.loc_to_ins)
-        if (in && in->GetLhsId()) locs_all.push_back(loc);
-    std::sort(locs_all.begin(), locs_all.end());
-    for (int loc : locs_all) {
-        IRFormPtr in = graph.get_ins_from_loc(loc);
-        defs_of[*in->GetLhsId()].push_back(loc);
-        Val& v = val[loc];
-        if (const auto* me =
-                dynamic_cast<const MoveExceptionExpression*>(in.get())) {
-            const std::string& t = me->get_type();
-            if (!t.empty() && (t.front() == 'L' || t.front() == '['))
-                v = Val{1, t};
-            else
-                v = refused;
-        } else if (const auto* mv = copy_of(in)) {
-            auto it = ud.find(VarLocKey{mv->rhs_id(), loc});
-            if (it == ud.end() || it->second.empty()) {
-                v = refused;
-                continue;
-            }
-            srcs[loc] = it->second;
-            for (int d : it->second) dependents[d].push_back(loc);
-            work.push_back(loc);
-        } else if (!null_const(in)) {
-            v = refused;
-        }
-    }
-    while (!work.empty()) {
-        int loc = work.front();
-        work.pop_front();
-        Val nv;
-        for (int d : srcs[loc]) {
-            auto it = d < 0 ? val.end() : val.find(d);
-            join(nv, it == val.end() ? refused : it->second);
-        }
-        Val& cur = val[loc];
-        if (nv.level == cur.level && nv.t == cur.t) continue;
-        cur = nv;
-        for (int dep : dependents[loc]) work.push_back(dep);
-    }
-    for (auto& [vid, locs] : defs_of) {
-        Val ct;
-        IRFormPtr var;
-        bool any_copy = false;
-        for (int loc : locs) {
-            join(ct, val[loc]);
-            if (const auto* mv = copy_of(graph.get_ins_from_loc(loc))) {
-                any_copy = true;
-                auto vit = mv->var_map.find(vid);
-                if (vit != mv->var_map.end()) var = vit->second;
+// Beyond-DAD: see dataflow.h.
+void TypeParamsAndCopies(
+    Graph& graph, const std::unordered_map<int, IRFormPtr>& lvars,
+    const std::unordered_map<std::string, std::string>& declared_params) {
+    for (const auto& [_, f] : lvars)
+        if (auto* self = dynamic_cast<ThisParam*>(f.get()))
+            self->set_type(self->cls);
+        else if (auto dp = declared_params.find(f->Vid());
+                 dynamic_cast<Param*>(f.get()) && dp != declared_params.end())
+            f->set_type(dp->second);
+    std::unordered_map<std::string, Variable*> vars;
+    for (const auto& [_, f] : lvars)
+        if (auto* v = dynamic_cast<Variable*>(f.get());
+            v && !dynamic_cast<Param*>(v))
+            vars[v->Vid()] = v;
+    std::vector<std::pair<Variable*, const MoveExpression*>> copies;
+    // written by something other than such a copy or a constant
+    std::set<std::string> written;
+    std::unordered_map<std::string, std::vector<const IRForm*>> values;
+    for (NodeBase* n : graph.rpo)
+        for (const auto& [_, ins] : LocWithIns(n)) {
+            const auto id = ins ? ins->GetLhsId() : std::nullopt;
+            if (!id) continue;
+            const auto rhs = ins->get_rhs();
+            const IRForm* value = rhs.empty() ? nullptr : rhs[0].get();
+            values[*id].push_back(value);
+            const auto* mv = dynamic_cast<const MoveExpression*>(ins.get());
+            const auto* c = dynamic_cast<const Constant*>(value);
+            if (mv && !dynamic_cast<const MoveResultExpression*>(mv) &&
+                (mv->move_kind() == MoveKind::Plain || mv->move_kind() == MoveKind::Wide)) {
+                if (auto it = vars.find(*id); it != vars.end())
+                    copies.emplace_back(it->second, mv);
+            } else if (!c || c->get_type().size() != 1) {
+                written.insert(*id);
             }
         }
-        if (ct.level != 1 || !any_copy || !var) continue;
-        if (dynamic_cast<Param*>(var.get())) continue;  // ThisParam derives
-        var->set_type(ct.t);
+    auto fits = [](const MoveExpression* mv, const std::string& t) {
+        return t.size() == 1 && (t == "J" || t == "D") == (mv->move_kind() == MoveKind::Wide);
+    };
+    // What something other than 0, 1 and booleans reaches, a copy at a time.
+    std::unordered_set<std::string> numbers;
+    {
+        std::unordered_map<std::string, std::vector<std::string>> copied_to;
+        std::vector<std::string> todo;
+        for (const auto& [vid, vs] : values)
+            for (const IRForm* v : vs) {
+                bool number;
+                if (const auto* c = dynamic_cast<const Constant*>(v)) {
+                    number = c->get_int_value() != 0 && c->get_int_value() != 1;
+                } else {
+                    const bool copy = v && v->is_ident() && values.count(v->Vid());
+                    if (copy) copied_to[v->Vid()].push_back(vid);
+                    number = !v || (v->get_type() != "Z" &&
+                                    (!copy || dynamic_cast<const Param*>(v)));
+                }
+                if (number && numbers.insert(vid).second) todo.push_back(vid);
+            }
+        while (!todo.empty()) {
+            const std::string vid = std::move(todo.back());
+            todo.pop_back();
+            for (const auto& dst : copied_to[vid])
+                if (numbers.insert(dst).second) todo.push_back(dst);
+        }
     }
+    std::set<std::string> retyped;
+    for (const auto& [dst, mv] : copies) {
+        const std::string vid = dst->Vid();
+        if (retyped.count(vid)) continue;
+        const std::string t = mv->get_rhs()[0]->get_type();
+        const std::string& old = dst->get_type();
+        if (!fits(mv, t)) continue;
+        // A number in a `boolean`: any `boolean` it also holds is `b ? 1 : 0`.
+        const bool number = old == "Z" && t != "Z" && fits(mv, old) && numbers.count(vid);
+        if (!number && fits(mv, old)) {
+            // an `int` copied into the `byte` the register held elsewhere;
+            // InferCascadeTypes narrows it again where every source allows it
+            const bool narrow = t == "I" && (old == "B" || old == "S" || old == "C");
+            if (!narrow || written.count(vid)) continue;
+        } else if (!number && written.count(vid) && old.size() != 1) {
+            continue;  // a reference on another path
+        }
+        dst->set_type(number ? "I" : t);
+        retyped.insert(vid);
+    }
+    // What it copies may be mistyped too: a constant in a register an object used.
+    for (const auto& [dst, mv] : copies)
+        if (dst->get_type().size() != 1 && !written.count(dst->Vid()))
+            dst->set_type(mv->move_kind() == MoveKind::Wide ? "J" : "I");
 }
 
 void SplitVariables(Graph& graph,
@@ -4517,47 +4769,134 @@ void SplitVariables(Graph& graph,
         }
     }
 
-    for (auto& [var_str, versions] : variables) {
-        if (versions.size() == 1) {
-            // dexllm#130, the unsplit half: a register whose ONLY version is
-            // defined by move-exception (and possibly the null constant, the
-            // `Throwable t = null; try {} catch (E e) { t = e; }` shape) takes
-            // the handler type rather than its last write elsewhere. Several
-            // handler types (one register reused across handlers that merge)
-            // → Throwable, the type every one of them is.
-            std::string ct;
-            bool all_catch = true;
-            MarkReassignedCatch(graph, versions[0].first);
-            for (int loc : versions[0].first) {
-                IRFormPtr in = loc < 0 ? nullptr : graph.get_ins_from_loc(loc);
-                if (!in) { all_catch = false; break; }
-                if (const auto* me =
-                        dynamic_cast<const MoveExceptionExpression*>(in.get())) {
-                    const std::string t = me->get_type();
-                    ct = ct.empty() || ct == t ? t : "Ljava/lang/Throwable;";
-                    continue;
-                }
-                auto rhs = in->get_rhs();
-                const auto* c = rhs.empty() ? nullptr
-                                            : dynamic_cast<Constant*>(rhs[0].get());
-                if (!c || c->get_int_value() != 0 ||
-                    (!c->get_type().empty() && c->get_type().front() == 'L')) {
-                    all_catch = false;
-                    break;
-                }
+    // Beyond-DAD: a parameter whose incoming value is never read, and whose
+    // register the body then uses for something else. That one version is a new
+    // variable, not the parameter: writing to `p1` gives it the parameter's type.
+    std::unordered_map<std::string, IRFormPtr> registers;
+    for (const auto& [_, v] : lvars)
+        if (v) registers.emplace(v->Vid(), v);
+    auto reused = [&](const std::string& vid, const std::vector<int>& defs) {
+        const auto it = registers.find(vid);
+        return it != registers.end() && dynamic_cast<Param*>(it->second.get()) &&
+               std::none_of(defs.begin(), defs.end(), [](int d) { return d < 0; });
+    };
+
+    // Beyond-DAD (dexllm#104): how often each register is written. One the
+    // version does not account for is a write nothing reads, and DAD leaves the
+    // register the type of its LAST write (`String v0 = 200`).
+    std::unordered_map<std::string, size_t> writes;
+    for (NodeBase* n : graph.rpo)
+        for (const auto& [_, ins] : LocWithIns(n))
+            if (const auto id = ins ? ins->GetLhsId() : std::nullopt) ++writes[*id];
+
+    // Beyond-DAD: the type a version's OWN definitions give it, not the one the
+    // register was last written with. DAD copies orig_var.type to every version
+    // (dataflow.py:382), so when a register is reused across types -- e.g.
+    // `const v0,#1` then `new-instance v0, LFoo;` then `iget v0,...:I` -- the
+    // object version inherits the last `int`, emitting invalid Java
+    // `int v0_x = new Foo()`. We read the defining instruction's rhs type
+    // instead (the value actually assigned). On multi-def disagreement prefer a
+    // reference/array type over a primitive (the bug direction). Empty/absent
+    // rhs -> "", and the version keeps the register's type.
+    // A `vDst = move vSrc` def is only PARTLY trusted: its rhs is the live,
+    // SHARED source Variable, whose get_type() reflects vSrc's LAST mutation --
+    // if vSrc is reused across types after the move the read is stale. The
+    // dangerous direction is a stale PRIMITIVE making an object version look
+    // primitive (the very bug we fix), so from a move source (is_ident rhs) we
+    // trust only a REFERENCE/array type of a `move-object` (which can only make
+    // the version more object-like, never wrongly primitive). An
+    // intrinsically-typed rhs (new-instance / const / field / invoke / cast --
+    // non-ident) is always trusted. dexllm#94: a `move-result` rhs is ident but is NOT a move source
+    // -- it is the invoke's own result temporary (Variable::invoke_result),
+    // created and written once by that invoke, so its type is the call's
+    // declared return type and cannot be stale. Trusting it only for a reference
+    // left a primitive result to the register's last write: `Math.min(II)I`
+    // into a register later reused for an `aget-float` rendered
+    // `float v0_3 = Math.min(...)`, then `a[v0_3]`.
+    auto type_of_defs = [&](const std::string& vid, const std::vector<int>& defs,
+                            const std::vector<int>& uses) {
+        std::string def_type;
+        bool bits = false;  // def_type is a constant's, which the opcode leaves open
+        auto is_ref = [](const std::string& t) {
+            return !t.empty() && (t.front() == 'L' || t.front() == '[');
+        };
+        for (int loc : defs) {
+            IRFormPtr ins = loc < 0 ? nullptr : graph.get_ins_from_loc(loc);
+            if (!ins) continue;
+            auto rhs = ins->get_rhs();
+            // Beyond-DAD (dexllm#130): a `move-exception` def has no rhs. Its
+            // type is the handler's exception type. JoinReferenceTypes joins
+            // it with the version's other defs.
+            if (const auto* me = dynamic_cast<const MoveExceptionExpression*>(ins.get())) {
+                if (!is_ref(def_type) && is_ref(me->get_type())) def_type = me->get_type();
+                continue;
             }
-            if (all_catch && !ct.empty()) {
-                std::string_view sv{var_str};
-                if (!sv.empty() && sv.front() == 'v') sv.remove_prefix(1);
-                try {
-                    auto it = lvars.find(std::stoi(std::string{sv}));
-                    // A Param's entry def has loc < 0, so all_catch is already
-                    // false for one; the exclusion keeps a Param's declared
-                    // type safe if that ever changes.
-                    if (it != lvars.end() && it->second &&
-                        !dynamic_cast<Param*>(it->second.get()))
-                        it->second->set_type(ct);
-                } catch (...) {}
+            if (rhs.empty() || !rhs[0]) continue;
+            std::string t = rhs[0]->get_type();
+            const auto* rv = dynamic_cast<Variable*>(rhs[0].get());
+            const bool invoke_result = rv && rv->invoke_result;
+            // The opcode of a copy says whether a reference moves.
+            const auto* mv = dynamic_cast<const MoveExpression*>(ins.get());
+            const bool primitive = mv && (mv->move_kind() == MoveKind::Plain ||
+                                          mv->move_kind() == MoveKind::Wide);
+            const bool trust = !t.empty() && (!rhs[0]->is_ident() || invoke_result ||
+                                              (is_ref(t) && !primitive));
+            const bool constant = dynamic_cast<Constant*>(rhs[0].get());
+            const bool names_the_bits =
+                bits && !constant &&
+                ((def_type == "J" && t == "D") || (def_type == "I" && t == "F"));
+            if (trust && (def_type.empty() || (is_ref(t) && !is_ref(def_type)) ||
+                          names_the_bits)) {
+                def_type = std::move(t);
+                bits = constant;
+            }
+        }
+        if (def_type.empty()) return def_type;
+        // A version that is itself a genuine ref+nonzero-int conflation (a real
+        // reference def AND a real int-literal def merging at a phi) has no
+        // single Java type -- the ref-preference above would type it a reference
+        // and render the misleading `zzj v = 1` -- so it is `Object` (the Writer
+        // then casts its ref uses). Only the flag is used: it is decided from
+        // the DIRECT def rhs types, which renaming a version does not touch.
+        bool conflated = false;
+        SplitConflatedVersion(vid, defs, uses, ud, graph, conflated);
+        return conflated ? std::string("Ljava/lang/Object;") : def_type;
+    };
+
+    // Such a write is of no version, so when it gave the register another type
+    // the version is a variable of its own.
+    auto dead_write = [&](const std::string& vid, const std::vector<int>& defs,
+                          const std::vector<int>& uses) {
+        const auto it = writes.find(vid);
+        if (it == writes.end() || it->second <= defs.size() ||
+            std::any_of(defs.begin(), defs.end(), [](int d) { return d < 0; }))
+            return false;
+        const auto var = registers.find(vid);
+        if (var == registers.end()) return false;
+        const std::string own = type_of_defs(vid, defs, uses);
+        return !own.empty() && own != var->second->get_type();
+    };
+
+    auto kind = [](const std::string& t) {
+        if (t.size() > 1) return 'L';
+        return t == "J" || t == "F" || t == "D" ? t.front() : 'I';
+    };
+    for (auto& [var_str, versions] : variables) {
+        if (versions.size() == 1 && !reused(var_str, versions[0].first) &&
+            !dead_write(var_str, versions[0].first, versions[0].second)) {
+            MarkReassignedCatch(graph, versions[0].first);
+            // The last write may be a copy, with the type its source had then.
+            const std::string own =
+                type_of_defs(var_str, versions[0].first, versions[0].second);
+            const auto reg = registers.find(var_str);
+            if (reg != registers.end() && own.size() == 1 &&
+                !dynamic_cast<Param*>(reg->second.get())) {
+                const char was = kind(reg->second->get_type());
+                if (was != kind(own) &&
+                    (was == 'L' ||
+                     // InferCascadeTypes proves a float or a double
+                     kind(own) == 'I' || own == "J"))
+                    reg->second->set_type(own);
             }
             continue;
         }
@@ -4578,12 +4917,16 @@ void SplitVariables(Graph& graph,
             const auto& [defs_vec, uses_vec] = versions[i];
             const int dmin = *std::min_element(defs_vec.begin(),
                                                defs_vec.end());
+            MarkReassignedCatch(graph, defs_vec);
+            // A parameter keeps its declared type.
+            const std::string own_type =
+                dmin < 0 ? std::string{} : type_of_defs(var_str, defs_vec, uses_vec);
             IRFormPtr new_version;
             if (dmin < 0) {
                 auto* tp = dynamic_cast<ThisParam*>(orig_var.get());
                 if (tp) {
                     new_version =
-                        std::make_shared<ThisParam>(var_str, orig_type);
+                        std::make_shared<ThisParam>(var_str, tp->cls);
                 } else {
                     new_version =
                         std::make_shared<Param>(var_str, orig_type);
@@ -4605,80 +4948,11 @@ void SplitVariables(Graph& graph,
                 v->name = var_str + "_" + std::to_string(i);
             }
             const std::string nv = new_version->Vid();
-            // Beyond-DAD type fix: each split version's type must come from its
-            // OWN definition, not orig_var's last-written type. DAD copies
-            // orig_var.type to every version (dataflow.py:382), so when a
-            // register is reused across types — e.g. `const v0,#1` then
-            // `new-instance v0, LFoo;` then `iget v0,…:I` — the object version
-            // inherits the last `int`, emitting invalid Java
-            // `int v0_x = new Foo()`. We read the defining instruction's rhs
-            // type instead (the value actually assigned). Param versions
-            // (dmin<0) keep orig_type (the declared parameter type). On
-            // multi-def disagreement prefer a reference/array type over a
-            // primitive (the bug direction). Empty/absent rhs → keep orig_type.
-            // A `vDst = move vSrc` def is only PARTLY trusted: its rhs is the
-            // live, SHARED source Variable, whose get_type() reflects vSrc's
-            // LAST mutation — if vSrc is reused across types after the move the
-            // read is stale. The dangerous direction is a stale PRIMITIVE
-            // making an object version look primitive (the very bug we fix), so
-            // from a move source (is_ident rhs) we trust only a REFERENCE/array
-            // type (which can only make the version more object-like, never
-            // wrongly primitive). An intrinsically-typed rhs (new-instance /
-            // const / field / invoke / cast — non-ident) is always trusted.
-            // dexllm#94: a `move-result` rhs is ident but is NOT a move source —
-            // it is the invoke's own result temporary (Variable::invoke_result),
-            // created and written once by that invoke, so its type is the
-            // call's declared return type and cannot be stale. Trusting it only
-            // for a reference left a primitive result to the register's last
-            // write: `Math.min(II)I` into a register later reused for an
-            // `aget-float` rendered `float v0_3 = Math.min(...)`, then `a[v0_3]`.
-            std::string def_type;
-            MarkReassignedCatch(graph, defs_vec);
-            std::string catch_type;  // dexllm#130: join of the handler types
-            bool other_def = false;  // a def that is neither one nor null
-            auto is_ref = [](const std::string& t) {
-                return !t.empty() && (t.front() == 'L' || t.front() == '[');
-            };
             for (int loc : defs_vec) {
                 if (loc < 0) continue;
                 IRFormPtr ins = graph.get_ins_from_loc(loc);
                 if (!ins) continue;
                 ins->replace_lhs(new_version);
-                // Beyond-DAD (dexllm#130): a `move-exception` def has no rhs, so
-                // the version kept the register's LAST write and a catch
-                // variable read `catch (java.lang.reflect.Method v)`. Its own
-                // type is the handler's exception type (Throwable for a
-                // catch-all, opcode_ins MoveException). Two handler types in one
-                // version join to Throwable. It is applied after the loop, and
-                // only when every other def is the null constant -- the rule
-                // the unsplit pass above applies -- so a real def of another
-                // type (a String, a nonzero int) keeps the type it gave.
-                if (const auto* me =
-                        dynamic_cast<const MoveExceptionExpression*>(ins.get())) {
-                    std::string t = me->get_type();
-                    if (is_ref(t))
-                        catch_type = catch_type.empty() || catch_type == t
-                                         ? t : "Ljava/lang/Throwable;";
-                } else {
-                    auto r = ins->get_rhs();
-                    const auto* c = r.empty() ? nullptr
-                                              : dynamic_cast<Constant*>(r[0].get());
-                    if (!c || c->get_int_value() != 0 || is_ref(c->get_type()))
-                        other_def = true;
-                }
-                auto rhs = ins->get_rhs();
-                if (!rhs.empty() && rhs[0]) {
-                    std::string t = rhs[0]->get_type();
-                    const auto* rv = dynamic_cast<Variable*>(rhs[0].get());
-                    const bool invoke_result = rv && rv->invoke_result;
-                    const bool trust =
-                        !t.empty() &&
-                        (!rhs[0]->is_ident() || is_ref(t) || invoke_result);
-                    if (trust &&
-                        (def_type.empty() || (is_ref(t) && !is_ref(def_type)))) {
-                        def_type = std::move(t);
-                    }
-                }
                 VarLocKey old_k{var_str, loc};
                 auto it = du.find(old_k);
                 if (it != du.end()) {
@@ -4687,28 +4961,7 @@ void SplitVariables(Graph& graph,
                     du[VarLocKey{nv, loc}] = std::move(val);
                 }
             }
-            if (!catch_type.empty() && !other_def) def_type = catch_type;
-            if (dmin >= 0 && !def_type.empty()) {
-                // Beyond-DAD (mixed-version conflation): among a multi-version
-                // register, a version that is itself a genuine ref+nonzero-int
-                // conflation (a real reference def AND a real int-literal def
-                // merging at a phi) has no single Java type — the multi-def
-                // ref-preference above would type it a reference and render the
-                // misleading `zzj v = 1`. The size==1 pre-pass Object-types the
-                // unsplit case; here we cover the split-register case, typing
-                // such a version `Object` (the Writer then casts its ref uses).
-                // Safe to call mid-rename: `conflated` is decided purely from
-                // DIRECT def rhs types — the preceding def-loop's replace_lhs
-                // touches only the LHS, not the rhs region_of reads, and this
-                // version's `ud` use-keys are still intact (each use-loc belongs
-                // to exactly one version, re-keyed only in its own uses-loop
-                // below). Only the flag is consumed; partitions are discarded.
-                bool conflated = false;
-                SplitConflatedVersion(var_str, defs_vec, uses_vec, ud, graph,
-                                      conflated);
-                new_version->set_type(conflated ? std::string("Ljava/lang/Object;")
-                                                 : def_type);
-            }
+            if (dmin >= 0 && !own_type.empty()) new_version->set_type(own_type);
             for (int loc : uses_vec) {
                 IRFormPtr ins = graph.get_ins_from_loc(loc);
                 if (!ins) continue;
@@ -4723,7 +4976,44 @@ void SplitVariables(Graph& graph,
             }
         }
     }
-    TypeCatchCopies(graph, ud);
+    // A value nothing reads is of no version. One a handler still needs is written
+    // out, and the register's last type need not be its own. An exception shares
+    // its variable with other exceptions, and with nothing else.
+    std::unordered_set<std::string> holds;   // written with more than exceptions
+    std::unordered_set<std::string> copied;  // read after a copy of a primitive
+    for (NodeBase* n : graph.rpo)
+        for (const auto& [loc, ins] : LocWithIns(n)) {
+            const auto id = ins ? ins->GetLhsId() : std::nullopt;
+            if (!id || dynamic_cast<MoveExceptionExpression*>(ins.get())) continue;
+            holds.insert(*id);
+            const auto* mv = dynamic_cast<const MoveExpression*>(ins.get());
+            if (mv && du.count(VarLocKey{*id, loc}) &&
+                (mv->move_kind() == MoveKind::Plain || mv->move_kind() == MoveKind::Wide))
+                copied.insert(*id);
+        }
+    for (NodeBase* n : graph.rpo)
+        for (const auto& [loc, ins] : LocWithIns(n)) {
+            const auto id = ins ? ins->GetLhsId() : std::nullopt;
+            if (!id || du.count(VarLocKey{*id, loc})) continue;
+            const auto rhs = ins->get_rhs();
+            const auto at = ins->var_map.find(*id);
+            auto* old = at == ins->var_map.end() ? nullptr
+                                                 : dynamic_cast<Variable*>(at->second.get());
+            const bool caught = dynamic_cast<MoveExceptionExpression*>(ins.get());
+            if (!old || (!caught && (rhs.empty() || !rhs[0] || rhs[0]->is_ident())))
+                continue;
+            if (caught && !holds.count(*id) && !dynamic_cast<Param*>(old)) continue;
+            const std::string own = caught ? ins->get_type() : rhs[0]->get_type();
+            // A parameter's type here is the register's last one, not the declared.
+            if (own.empty() || (own == old->get_type() && !dynamic_cast<Param*>(old) &&
+                                (own.size() == 1 || !copied.count(*id))))
+                continue;
+            auto dead = std::make_shared<Variable>("v" + std::to_string(nb_vars));
+            dead->set_type(own);
+            dead->name = old->name + "_" + std::to_string(nb_vars);
+            lvars[nb_vars++] = dead;
+            ins->replace_lhs(dead);
+        }
 }
 
 // =============================================================================
@@ -5113,6 +5403,45 @@ std::vector<Variable*> ScopeEscapingDefs(
     std::vector<Variable*> out;
     for (auto& [key, v] : hoist) out.push_back(v);
     return out;
+}
+
+// Beyond-DAD (dexllm#101) — see dataflow.h.
+void TypeBitwiseNodes(Graph& graph) {
+    // operands before the node that holds them, over an explicit stack: an
+    // expression tree is as deep as the input makes it
+    std::unordered_set<IRForm*> seen;
+    std::vector<std::pair<IRForm*, bool>> stack;
+    for (NodeBase* n : graph.nodes)
+        for (auto& [loc, ins] : LocWithIns(n))
+            if (ins) stack.emplace_back(ins.get(), false);
+    while (!stack.empty()) {
+        auto [f, operands_done] = stack.back();
+        stack.pop_back();
+        if (!operands_done) {
+            if (!seen.insert(f).second) continue;
+            stack.emplace_back(f, true);
+            for (auto& [id, v] : f->var_map)
+                if (v) stack.emplace_back(v.get(), false);
+            for (auto& r : f->get_rhs())
+                if (r) stack.emplace_back(r.get(), false);
+            continue;
+        }
+        auto* be = dynamic_cast<BinaryExpression*>(f);
+        if (!be || (be->type != "I" && be->type != "Z") ||
+            (be->op() != "&" && be->op() != "|" && be->op() != "^"))
+            continue;
+        bool boolean = true, any = false;
+        for (const std::string& id : {be->arg1_id(), be->arg2_id()}) {
+            auto it = be->var_map.find(id);
+            const IRForm* a =
+                it == be->var_map.end() ? nullptr : it->second.get();
+            if (a && !dynamic_cast<const Constant*>(a) && a->get_type() == "Z")
+                any = true;
+            else if (!BitwiseBoolConstant(be->op(), "Z", a))
+                boolean = false;
+        }
+        be->type = boolean && any ? "Z" : "I";
+    }
 }
 
 }  // namespace dexkit::dad

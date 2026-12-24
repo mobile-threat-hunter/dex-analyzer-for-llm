@@ -87,7 +87,7 @@ BODIES = {
         "while (p1 > 0) {",
         "try {",
         "H.a();",
-        "} catch (RuntimeException v0) {",
+        "} catch (RuntimeException v0_2) {",
         "p1 -= 2;",
         "continue;",
         "}",

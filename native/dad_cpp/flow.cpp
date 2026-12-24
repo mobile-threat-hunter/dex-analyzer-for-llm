@@ -52,6 +52,7 @@ Raises RaisedBy(const IRForm& ins) {
     if (auto* c = dynamic_cast<const CheckCastExpression*>(&ins)) {
         auto it = c->var_map.find(c->arg_id());
         auto* k = it == c->var_map.end() ? nullptr : dynamic_cast<const Constant*>(it->second.get());
+        if (c->clsdesc() == "Ljava/lang/Object;") return Raises::Nothing;
         if (!k || k->get_int_value() != 0 || k->get_type() == "Ljava/lang/String;" ||
             k->get_type() == "Ljava/lang/Class;")
             out = std::max(out, Raises::Unchecked);

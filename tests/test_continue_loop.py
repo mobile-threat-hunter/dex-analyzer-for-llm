@@ -208,7 +208,7 @@ BODIES = {
         "} else {",
         "L.a();",
         "}",
-        "} catch (RuntimeException v1) {",
+        "} catch (RuntimeException v1_5) {",
         "if (!L.t(v0_0)) {",
         "return false;",
         "}",

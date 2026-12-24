@@ -910,7 +910,7 @@ IRFormPtr GenInvokeRetName::New() {
     ++num_;
     auto tmp = std::make_shared<Variable>("tmp" + std::to_string(num_));
     tmp->invoke_result = true;  // beyond-DAD, dexllm#94 — see Variable
-    ret_ = tmp;
+    SetTo(tmp);
     return ret_;
 }
 

@@ -4,6 +4,6 @@
   "apk_match": "a2dp.Vol",
   "limit": 80,
   "backend": "dad",
-  "type_jaccard_floor": 0.3159,
+  "type_jaccard_floor": 0.3523,
   "invalid_ceiling": 0
 }

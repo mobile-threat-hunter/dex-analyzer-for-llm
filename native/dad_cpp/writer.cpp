@@ -248,17 +248,16 @@ public:
 
     // ─── visit_astore: DAD writer.py:509 ─────────────────────────────────
     void visit_astore(IRForm* array, IRForm* index, IRForm* rhs,
-                      std::string_view kind) override {
+                      std::string_view kind, std::string_view array_use) override {
         w_->WriteIndent();
-        visit_ins(array);
+        emit_array(array, array_use);
         w_->Write("[");
-        visit_ins(index);
+        emit_int(index);
         w_->Write("] = ");
         // `dArr[i] = <raw-bits int const>` → `= 0.5`; dexllm#102: `flags[i] =
         // true` (aput-boolean), `arr[i] = null` (aput-object).
-        const std::string at = array ? array->get_type() : std::string();
-        if (!emit_const_at(ConstContext::Value, ArrayStorePositionType(kind, at), rhs))
-            visit_ins(rhs);
+        const std::string at = ArrayUseType(array, array_use);
+        emit_at(ConstContext::Value, ArrayStorePositionType(kind, at), rhs);
         w_->EndIns();
     }
 
@@ -270,7 +269,7 @@ public:
         w_->Write(".");
         w_->Write(name);
         w_->Write(" = ");
-        if (!emit_const_at(ConstContext::Value, ftype, rhs)) visit_ins(rhs);
+        emit_at(ConstContext::Value, ftype, rhs);
         w_->EndIns();
     }
 
@@ -286,7 +285,7 @@ public:
         w_->Write(" = ");
         // `this.doubleField = <raw-bits int const>` → `= 0.5`; dexllm#102:
         // `this.flag = true`, `this.listener = null`.
-        if (!emit_const_at(ConstContext::Value, ftype, rhs)) visit_ins(rhs);
+        emit_at(ConstContext::Value, ftype, rhs);
         w_->EndIns();
     }
 
@@ -452,26 +451,9 @@ public:
 
     // One argument at a position of declared type `pt`.
     void emit_arg_at(IRForm* arg, std::string_view pt) {
-        // Beyond-DAD (LLM-comprehension): a genuinely-conflated register is
-        // typed `Object` (see InferCascadeTypes). Where it is passed at a
-        // MORE SPECIFIC reference-parameter position, emit an explicit
-        // `(Type) v` cast so the consuming LLM sees its real type at THIS
-        // use (the original dex reused one register for two types; the cast
-        // makes each use's type explicit instead of a misleading single
-        // declaration).
-        if (arg && !pt.empty() && (pt.front() == 'L' || pt.front() == '[')
-            && pt != "Ljava/lang/Object;"
-            && arg->get_type() == "Ljava/lang/Object;") {
-            w_->Write("((");
-            w_->Write(GetType(std::string(pt)));
-            w_->Write(") ");
-            visit_ins(arg);
-            w_->Write(")");
-            return;
-        }
         // dexllm#102: an invocation context — Z / reference / F / D, and an
         // explicit narrowing cast at a B / S / C parameter.
-        if (!emit_const_at(ConstContext::Argument, pt, arg)) visit_ins(arg);
+        emit_at(ConstContext::Argument, pt, arg);
     }
 
     // ─── visit_invoke: DAD writer.py:542 ─────────────────────────────────
@@ -573,16 +555,12 @@ public:
         static const std::string kEmptyRet;
         const std::string& rt =
             w_->snap_ ? w_->snap_->meta.ret_type : kEmptyRet;
-        if (emit_const_at(ConstContext::Value, rt, arg)) {
-            w_->EndIns();
-            return;
-        }
-        visit_ins(arg);
+        emit_at(ConstContext::Value, rt, arg);
         w_->EndIns();
     }
     void visit_nop() override {}
 
-    void visit_switch(IRForm* arg) override { visit_ins(arg); }
+    void visit_switch(IRForm* arg) override { emit_int(arg); }
 
     void visit_check_cast(IRForm* arg, std::string_view atype) override {
         w_->Write("((");
@@ -590,30 +568,35 @@ public:
         w_->Write(") ");
         // dexllm#102: a check-cast's target is always a reference type, so an
         // untyped constant there is the null reference — `(Void[]) null`.
-        if (!emit_const_at(ConstContext::Value, "Ljava/lang/Object;", arg))
-            visit_ins(arg);
+        emit_at(ConstContext::Value, "Ljava/lang/Object;", arg);
         w_->Write(")");
     }
 
-    void visit_aload(IRForm* array, IRForm* index) override {
-        visit_ins(array);
+    void visit_aload(IRForm* array, IRForm* index,
+                     std::string_view array_use) override {
+        emit_array(array, array_use);
         w_->Write("[");
-        visit_ins(index);
+        emit_int(index);
         w_->Write("]");
     }
-    void visit_alength(IRForm* array) override {
-        visit_ins(array);
+    void visit_alength(IRForm* array, std::string_view array_use) override {
+        emit_array(array, array_use);
         w_->Write(".length");
     }
     void visit_new_array(std::string_view atype, IRForm* size) override {
         // DAD: get_type(atype[1:]) — strip leading '[' from "[I" → "I" → "int".
         std::string_view inner = atype;
         if (!inner.empty() && inner.front() == '[') inner.remove_prefix(1);
+        // Beyond-DAD: the size goes first (`new int[n][]`); DAD writes
+        // `new int[][n]`, which does not parse.
+        size_t dims = 0;
+        while (dims < inner.size() && inner[dims] == '[') ++dims;
         w_->Write("new ");
-        w_->Write(GetType(inner));
+        w_->Write(GetType(inner.substr(dims)));
         w_->Write("[");
-        visit_ins(size);
+        emit_int(size);
         w_->Write("]");
+        for (; dims; --dims) w_->Write("[]");
     }
     void visit_filled_new_array(std::string_view atype, int /*size*/,
                                 const std::vector<IRForm*>& args) override {
@@ -624,7 +607,7 @@ public:
         // a `0` in a reference array is `null`.
         const std::string elem = FilledArrayElementPositionType(atype);
         for (size_t i = 0; i < args.size(); ++i) {
-            if (!emit_const_at(ConstContext::Value, elem, args[i])) visit_ins(args[i]);
+            emit_at(ConstContext::Value, elem, args[i]);
             if (i + 1 < args.size()) w_->Write(", ");
         }
         // DAD writer.py:652 writes '})' here, and nothing opens the ')' it
@@ -731,8 +714,7 @@ public:
         w_->WriteIndent();
         w_->Write("throw ");
         // dexllm#102: only a reference is throwable — `throw null`.
-        if (!emit_const_at(ConstContext::Value, "Ljava/lang/Throwable;", ref))
-            visit_ins(ref);
+        emit_at(ConstContext::Value, "Ljava/lang/Throwable;", ref);
         w_->EndIns();
     }
 
@@ -768,13 +750,52 @@ public:
             }
             case K::NarrowCast:
                 // the spelling visit_cast gives a CastExpression: `((char) 125)`
-                w_->Write(lit->narrow == 'C' ? "((char) "
-                          : lit->narrow == 'B' ? "((byte) " : "((short) ");
+                write_narrow_cast(lit->narrow);
                 w_->Write(std::to_string(lit->raw));
                 w_->Write(")");
                 break;
         }
         return true;
+    }
+
+    void write_narrow_cast(char narrow) {
+        w_->Write(narrow == 'C' ? "((char) "
+                  : narrow == 'B' ? "((byte) " : "((short) ");
+    }
+
+    // The operand at a position of type `target`: a constant spelled by
+    // `ConstantAt`, a cast by `CastAt`, a boolean / int conversion by
+    // `BoolConversionAt` (dexllm#101), anything else as it is.
+    void emit_at(ConstContext ctx, std::string_view target, IRForm* operand) {
+        if (emit_const_at(ctx, target, operand)) return;
+        if (CastAt(target, operand)) {
+            w_->Write("((");
+            w_->Write(GetType(std::string(target)));
+            w_->Write(") ");
+            visit_ins(operand);
+            w_->Write(")");
+            return;
+        }
+        const auto conv = BoolConversionAt(target, operand);
+        // `cond ? 1 : 0` is an `int`, which no byte / short / char takes
+        const char narrow = conv == BoolConversion::ToInt ? target[0] : 'I';
+        const bool cast = narrow == 'B' || narrow == 'S' || narrow == 'C';
+        if (cast) write_narrow_cast(narrow);
+        if (conv != BoolConversion::None) w_->Write("(");
+        visit_ins(operand);
+        if (conv == BoolConversion::ToInt) w_->Write(cast ? " ? 1 : 0))" : " ? 1 : 0)");
+        if (conv == BoolConversion::ToBool) w_->Write(" != 0)");
+    }
+    // An array that is read, written or measured: `((int[]) v)[0]`.
+    void emit_array(IRForm* array, std::string_view array_use) {
+        if (CastAt(array_use, array))
+            emit_at(ConstContext::Value, array_use, array);
+        else
+            visit_ins(array);
+    }
+    // An array index, an array size and a switch operand are `int` positions.
+    void emit_int(IRForm* operand) {
+        emit_at(ConstContext::Operand, "I", operand);
     }
 
     void visit_binary_expression(std::string_view op, std::string_view etype,
@@ -787,7 +808,7 @@ public:
                 w_->Write(*b ? "true" : "false");
                 return;
             }
-            if (!emit_const_at(ConstContext::Operand, etype, a)) visit_ins(a);
+            emit_at(ConstContext::Operand, etype, a);
         };
         w_->Write("(");
         operand(arg1);
@@ -805,7 +826,7 @@ public:
         w_->Write("(");
         w_->Write(op);
         w_->Write(" ");
-        if (!emit_const_at(ConstContext::Operand, operand_type, arg)) visit_ins(arg);
+        emit_at(ConstContext::Operand, operand_type, arg);
         w_->Write(")");
     }
     void visit_cast(std::string_view op, std::string_view operand_type,
@@ -813,16 +834,30 @@ public:
         w_->Write("(");
         w_->Write(op);
         w_->Write(" ");
-        if (!emit_const_at(ConstContext::Operand, operand_type, arg)) visit_ins(arg);
+        emit_at(ConstContext::Operand, operand_type, arg);
         w_->Write(")");
     }
     void visit_cond_expression(std::string_view op, std::string_view etype,
                                 IRForm* arg1, IRForm* arg2) override {
-        if (!emit_const_at(ConstContext::Operand, etype, arg1)) visit_ins(arg1);
+        if (op == Op::CMP || op == Op::CMPG) {
+            // Beyond-DAD (dexllm#95): no Java operator is `cmp`. A NaN is
+            // neither side of the first test nor equal, so it ends in the last
+            // arm: -1 for cmpl, 1 for cmpg.
+            const bool g = op == Op::CMPG;
+            w_->Write("(");
+            visit_cond_expression(g ? Op::LOWER : Op::GREATER, etype, arg1, arg2);
+            w_->Write(g ? " ? -1 : (" : " ? 1 : (");
+            visit_cond_expression(Op::EQUAL, etype, arg1, arg2);
+            w_->Write(g ? " ? 0 : 1))" : " ? 0 : -1))");
+            return;
+        }
+        const std::string pt = ComparedPositionType(op, etype, arg1, arg2);
+        const auto ctx = pt == "Z" ? ConstContext::Value : ConstContext::Operand;
+        emit_at(ctx, pt, arg1);
         w_->Write(" ");
         w_->Write(op);
         w_->Write(" ");
-        if (!emit_const_at(ConstContext::Operand, etype, arg2)) visit_ins(arg2);
+        emit_at(ctx, pt, arg2);
     }
     void visit_condz_expression(std::string_view op, IRForm* arg) override {
         // DAD writer.py:727-730 — if condz wraps a BinaryCompExpression (long
@@ -837,7 +872,13 @@ public:
         }
         if (!arg) return;
         std::string atype = arg->get_type();
-        if (atype == "Z") {
+        if (atype == "Z" && op != Op::EQUAL && op != Op::NEQUAL) {
+            // `if-lez` of a boolean asks about the NUMBER (dexllm#101)
+            emit_int(arg);
+            w_->Write(" ");
+            w_->Write(op);
+            w_->Write(" 0");
+        } else if (atype == "Z") {
             if (op == Op::EQUAL) w_->Write("!");
             visit_ins(arg);
         } else {
@@ -886,19 +927,20 @@ private:
         // `double v = <raw-bits int const>` → `double v = 0.5`: the lhs type is
         // the position's type (dexllm#102 — and in a Value context `boolean v =
         // true`, `Foo v = null`).
-        if (rhs && !(lhs && emit_const_at(ctx, lhs->get_type(), rhs))) {
-            visit_ins(rhs);
-        }
+        if (rhs) emit_at(ctx, lhs ? lhs->get_type() : std::string(), rhs);
         w_->EndIns();
     }
 
     // DAD: writer.py:136 write_inplace_if_possible — recognize x = x op y patterns.
     void write_inplace_if_possible(IRForm* lhs, IRForm* rhs) {
         auto* bin = dynamic_cast<BinaryExpression*>(rhs);
-        if (bin) {
+        if (bin && !dynamic_cast<BinaryCompExpression*>(bin)) {
             IRForm* arg1 = MapGet(bin, bin->arg1_id());
             IRForm* arg2 = MapGet(bin, bin->arg2_id());
-            if (arg1 == lhs) {
+            // `flag |= mask` has no compound spelling when the result needs a
+            // conversion back (dexllm#101)
+            if (arg1 == lhs && lhs &&
+                BoolConversionAt(lhs->get_type(), bin) == BoolConversion::None) {
                 // post-inc/dec for ±1
                 auto* cst = dynamic_cast<Constant*>(arg2);
                 if (cst && (bin->op() == "+" || bin->op() == "-")
@@ -919,8 +961,7 @@ private:
                 // as in visit_binary_expression and the AST.
                 if (auto b = BitwiseBoolConstant(bin->op(), bin->get_type(), arg2))
                     w_->Write(*b ? "true" : "false");
-                else if (!emit_const_at(ConstContext::Operand, bin->get_type(), arg2))
-                    visit_ins(arg2);
+                else emit_at(ConstContext::Operand, bin->get_type(), arg2);
                 w_->EndIns();
                 return;
             }

@@ -300,7 +300,7 @@ _EXPECTED_BODY: dict[str, list[str]] = {
     "mutual3": ["int v3 = (((v3 << -1) << -1) << -1);"],
     "self_2addr": ["int v1 += v1;"],
     "self_with_sibling": ["int v1 += 3;"],
-    "self_unary": ["unknownType v1 = (- v1);"],
+    "self_unary": ["int v1 = (- v1);"],
     "self_array_length": ["int v1 = v1.length;"],
     "self_array_load": ["unknownType v1 = v1[v1];"],
     "self_move": [],

@@ -173,9 +173,9 @@ REFUSED = {
         "return v1;",
     ],
     "reuseThis()LAlias;": [
-        "Alias v4 = new Alias;",
-        'v4("A", 0);',
-        "return v4;",
+        "Alias v3_0 = new Alias;",
+        'v3_0("A", 0);',
+        "return v3_0;",
     ],
     "crossBlock(Z)LAlias;": [
         "int v3;",
