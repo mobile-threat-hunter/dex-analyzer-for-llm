@@ -30,7 +30,7 @@ BODIES = {
         "(v0_0 > p2 ? 1 : (v0_0 == p2 ? 0 : -1)); }"
     ),
     "constant(D)I": (
-        "public static int constant(double p3) { return (p3 < 1 ? -1 : (p3 == 1 ? "
+        "public static int constant(double p3) { return (p3 < 1.0 ? -1 : (p3 == 1.0 ? "
         "0 : 1)); }"
     ),
     "greaterD(DD)I": (

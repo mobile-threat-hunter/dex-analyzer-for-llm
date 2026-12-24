@@ -754,7 +754,9 @@ def _java_forms(bits, width):
     else:
         signed = bits - (1 << 64) if bits >> 63 else bits
         x = struct.unpack("<d", struct.pack("<Q", bits))[0]
-        forms, box = {str(signed), str(signed) + "L", "%.17g" % x}, "Double"
+        text = "%.17g" % x
+        text += "" if set(text) & set(".en") else ".0"
+        forms, box = {str(signed), str(signed) + "L", text}, "Double"
     if math.isnan(x):
         forms.add(f"{box}.NaN")
     elif math.isinf(x):
@@ -920,7 +922,7 @@ def test_three_readers_agree_on_a_wide_high16(tmp_path):
     # ...so the third reader is checked by value, scoped to this one call: the
     # decompiler must render the same -42.0 the other two readers loaded
     java = dk.decompile_method("LTestDynamicBootstrapArguments;->testCallSites()V")
-    assert "Double.valueOf(-42)" in java, java
+    assert "Double.valueOf(-42.0)" in java, java
 
 
 def test_three_readers_agree_on_an_infinite_high16(tmp_path):

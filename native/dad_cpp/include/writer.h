@@ -140,4 +140,14 @@ std::string EscapeJavaString(std::string_view raw);
 // one literal unary minus may apply to); a named-constant spelling is #89's call.
 std::string FormatLongLiteral(int64_t value);
 
+// A `float` literal, in the digits that round-trip a binary32.
+std::string FormatFloatLiteral(float value);
+
+// A `double` literal (dexllm#118), in the digits that round-trip a binary64. Like
+// the other two it is shared by the Writer and the static-initializer decoder. A
+// whole value is written with its point, as the AST has it (`1e+17` needs none):
+// `-0` is the int 0 and loses the sign, `1 / 2` is an int division, `10000000000`
+// is no int at all, and a bare `1` picks an `(I)` overload.
+std::string FormatDoubleLiteral(double value);
+
 }  // namespace dexkit::dad

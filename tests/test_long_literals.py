@@ -59,13 +59,13 @@ _BODY = {
     "storeInstance()V": "this.iJ = 2147483648L;",
     # controls: an int, and a const-wide the DOUBLE position reinterprets
     "argInt()V": "LongLiterals.takeOv(220);",
-    "argDouble()V": "LongLiterals.takeD(1);",
+    "argDouble()V": "LongLiterals.takeD(1.0);",
     # a conversion / negation reads its operand as a TYPE (review finding):
     # the long ones keep `L`, double/float bits are projected, never `...L`
     "castLong()I": "return ((int) 4294967296L);",
     "negLong()J": "return (- 5L);",
-    "castDoubleBits()I": "return ((int) 1);",
-    "negDoubleBits()D": "return (- 1);",
+    "castDoubleBits()I": "return ((int) 1.0);",
+    "negDoubleBits()D": "return (- 1.0);",
     "negFloatBits()F": "return (- 1f);",
 }
 

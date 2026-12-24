@@ -39,7 +39,7 @@ BODIES = {
     ),
     "constOrElement(Z[D)D": (
         "public static double constOrElement(boolean p4, double[] p5) { double v0 "
-        "= 0; if (p4) { v0 = p5[0]; } return v0; }"
+        "= 0.0; if (p4) { v0 = p5[0]; } return v0; }"
     ),
     "deadIntoParam(ZII)Z": (
         "public static boolean deadIntoParam(boolean p1, int p2, int p3) { try { "

@@ -26,8 +26,7 @@ FIXTURE = DATA / "fill-array.dex"
 
 EXPECTED = {
     "floats()[F": "v0_1 = {0f, 1f, 0.5f, Float.NaN};",
-    # whole-number doubles print as integers, as the scalar path does (#118)
-    "doubles()[D": "v0_1 = {0, 1, -1.5};",
+    "doubles()[D": "v0_1 = {0.0, 1.0, -1.5};",
     "longs()[J": "v0_1 = {9223372036854775807L, 5L};",
     # controls: int[] and char[] payloads stay integers
     "ints()[I": "v0_1 = {1065353216, -1, 7};",

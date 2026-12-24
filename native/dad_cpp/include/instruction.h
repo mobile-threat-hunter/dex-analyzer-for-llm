@@ -1225,6 +1225,12 @@ std::optional<bool> BitwiseBoolConstant(std::string_view op,
                                         std::string_view expr_type,
                                         const IRForm* operand);
 
+// Whether `v = v op operand` is `v++` / `v--`. Beyond-DAD (dexllm#118): in a float
+// or double operation a constant holds raw bits, and the bits 1 are not the number.
+// Shared by both emitters.
+bool StepsByOne(std::string_view op, std::string_view expr_type,
+                const IRForm* operand);
+
 // Beyond-DAD (dexllm#102). A Dalvik `const*` is UNTYPED: every handler builds an
 // integer-typed Constant (DAD opcode_ins.py:263+), and what the bits MEAN is
 // decided by the position that consumes them — the declared type of the

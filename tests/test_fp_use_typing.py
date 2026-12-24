@@ -51,13 +51,13 @@ def _lines(text):
 POSITIVE = {
     # the corpus shape, LookupTableInterpolator.getInterpolation byte for byte
     "interp(F)F": ["float v4_0 = 1f;", "v4_0 = 0f;", "return v4_0;"],
-    # the wide twin: whole-number doubles render as `1` (valid widening)
-    "interpD(D)D": ["double v4_0 = 1;", "v4_0 = 0;", "return v4_0;"],
+    # the wide twin
+    "interpD(D)D": ["double v4_0 = 1.0;", "v4_0 = 0.0;", "return v4_0;"],
     "store(F[I)V": ["float v2_2;", "v2_2 = 1f;", "FpReuse.sOut = (v3_0 * v2_2);"],
     # typed by the backwards propagation: its only use is a move
     "viaMove(FI[I)F": ["float v1_0 = 2f;", "v1_0 = 3f;"],
     "retF(I)F": ["float v0 = 1f;", "v0 = 2f;", "return v0;"],
-    "retD(I)D": ["double v0 = 1;", "v0 = 2;", "return v0;"],
+    "retD(I)D": ["double v0 = 1.0;", "v0 = 2.0;", "return v0;"],
     "cmpF(IF)I": ["float v0 = 1f;", "v0 = 2f;"],
     "negF(I)F": ["float v0 = 1f;", "v0 = 2f;", "return (- v0);"],
     "castF(I)I": ["float v0 = 1.5f;", "v0 = 2.5f;", "return ((int) v0);"],
@@ -305,7 +305,7 @@ _CORPUS = {
     "Landroidx/constraintlayout/motion/widget/MotionPaths;->setView"
     "(Landroid/view/View;[I[D[D[D)V": (
         "move-wide/from16 v14, v18",
-        ("double v18_1 = 0;", "double v14_4 = v18_1;"),
+        ("double v18_1 = 0.0;", "double v14_4 = v18_1;"),
     ),
 }
 

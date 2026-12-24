@@ -233,11 +233,12 @@ androguard gets wrong:
   class is written where it is constructed, `new Runnable() { … }`, with `Outer.this` and
   the captured names in its body (dexllm#129; the AST keeps the construction).
 - **Literals** — boolean `return false/true` (not `return 0/1`), `return null` for a null reference,
-  IEEE-754 `float`/`double` literals (`1.0f`, `Double.NaN`) where androguard prints the raw integer
+  IEEE-754 `float`/`double` literals (`1f`, `Double.NaN`) where androguard prints the raw integer
   bits, and `null`/`true`/`false` field initializers (not Python `None`/`True`/`False`).
   Every `long` literal carries its `L` (`220L`, `946728000000L`), in a method body and a static
   initializer alike — by type, not only past the int range, so a call reads as the `(J)` overload
-  the bytecode binds (dexllm#92).
+  the bytecode binds (dexllm#92). A whole `double` keeps its point (`1.0`, `-0.0`), so it is
+  not read as an `int` (dexllm#118).
   A static initializer's float payload is zero-extended to the **right**, as ART reads it, so a
   short encoding decodes to the constant the class declares rather than to a denormal (dexllm#70).
   A static value with **no Java expression form at all** — a `MethodHandle`, a method reference, an

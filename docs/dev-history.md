@@ -13345,3 +13345,38 @@ bytecode does not. It is cast only when every value that reaches it is of that t
   Java has no legal form for either.
 * The gate's one BROKE, `LEdges;-><init>(SZ)V`, is such a body: its old error was
   classed as noise by the gate and hid the rest.
+
+### A whole `double` keeps its decimal point (dexllm#118, 2026-12-24)
+
+A whole `double` was written as DAD writes it, `1`, on the ground that Java widens the
+int. It does not where the int is another value: `-0` is 0, `1 / 2` is 0,
+`10000000000` is not an int at all, and a bare `1` as an argument picks an `(I)` or
+`(Object)` overload. The AST had the point already, so the two views disagreed. The
+user chose the `.0` everywhere over only where it matters. Beyond-DAD, in the emitters:
+how a value is spelled has no earlier origin.
+
+**One speller.** `FormatDoubleLiteral` / `FormatFloatLiteral` (`writer.cpp`) now also
+write the static initializers (`dexitem_code_source.cpp`), which had a copy. They use
+`std::to_chars`: `snprintf` follows `LC_NUMERIC`, so a host that had set a
+decimal-comma locale got `0,5`.
+
+**Found on the way:** a constant in a float or double sum is raw bits, and the test
+for `v++` read the bits, so `v += 4.9E-324` (the bits 1) was written `v++`, in the
+text and in the AST. `StepsByOne` (`instruction.cpp`) is the one test for both.
+
+**Measured (a/b OFF = `6076f87a`, commit ffd62bf, vs ON `79422f2f`, SAME capture)**
+over 90 sources, corpus and fixtures: text changed 446 methods (328 distinct pairs, 429
+of the methods from the corpus), no method whose AST alone changed. The only
+differences that are not a `.0` are the two fixtures of the `v++` defect. javac gate
+over 330 changed distinct methods: **clean 310 -> 312, errors 72 -> 70, 0 BROKE**.
+
+**Gates:** parity 29/29; 2,977 passed (2,519 with no corpus, 2,840 with the committed
+one); sweep of 242,521 blocks, 0 crashes, 0 errors; three hash seeds, one output. 21 mutants of the C++, all killed (a build failure is not a kill); two
+survived a first run, `+= 2` and `|= 1` taken for a step, and are fixtures now.
+`to_chars` against `snprintf` over 611M floats and 122M doubles: 0 differences.
+
+**Two review rounds.** The first found the locale, the `v++` and ten test expectations
+of the old spelling; the second no defect, a missing `long` step and a stale comment.
+
+**Residual:** the locale test skips where no decimal-comma locale is installed. This
+resolves the residual the two records before this one name.

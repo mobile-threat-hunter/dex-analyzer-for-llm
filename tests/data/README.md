@@ -331,6 +331,12 @@ follow-less if inside a case whose false arm is the switch follow; `fallDefault`
 default that is case 3's block and falls through into case 4. It is part of this
 project and carries this project's licence.
 
+`double-literals.dex` (md5 `2556d804e04925591347a2a30d0ada8f`) was written for dexllm#118
+and assembled the same way (`-a 26`) from the committed `double-literals.smali`: a
+whole `double`, `-0.0` among them, at a return, an argument, a negation, a division
+of two constants, an array payload and a static initializer, and loops that add
+the bits 1 beside ones that add a real one, a two, and `|= 1`. It is part of this project and carries this project's licence.
+
 `long-literals.dex` (md5 `89fb3ba54f294cc4c25a6c3c9091d5e7`) was written for dexllm#92
 and assembled from the committed `long-literals.smali` with the smali 3.0.9
 assembler bundled in jadx 1.5.3 (`java -cp jadx-1.5.3-all.jar

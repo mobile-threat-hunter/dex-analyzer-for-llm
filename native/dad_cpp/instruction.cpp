@@ -1694,6 +1694,15 @@ std::optional<bool> BitwiseBoolConstant(std::string_view op,
     return c->get_int_value() == 1;
 }
 
+// Beyond-DAD (dexllm#118) — see instruction.h.
+bool StepsByOne(std::string_view op, std::string_view expr_type,
+                const IRForm* operand) {
+    if ((op != "+" && op != "-") || expr_type == "F" || expr_type == "D")
+        return false;
+    auto* c = dynamic_cast<const Constant*>(operand);
+    return c && c->get_int_value() == 1;
+}
+
 // Beyond-DAD (dexllm#102) — see instruction.h.
 std::optional<ConstLiteral> ConstantAt(ConstContext ctx,
                                        std::string_view pt,

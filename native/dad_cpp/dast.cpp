@@ -673,9 +673,8 @@ AstValue JSONWriter::write_inplace_if_possible(IRForm* lhs, IRForm* rhs) {
         if (lhs == arg1 && lhs &&
             BoolConversionAt(lhs->get_type(), bin) == BoolConversion::None) {
             IRForm* exp_rhs = MapGet(bin, bin->arg2_id());
-            auto* cst = dynamic_cast<Constant*>(exp_rhs);
             const std::string& bop = bin->op();
-            if ((bop == "+" || bop == "-") && cst && cst->get_int_value() == 1) {
+            if (StepsByOne(bop, bin->get_type(), exp_rhs)) {
                 return UnaryPostfix(visit_expr(lhs), bop + bop);
             }
             // dexllm#94: same boolean-constant spelling as the binary node

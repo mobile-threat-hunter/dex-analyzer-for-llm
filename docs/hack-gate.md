@@ -121,7 +121,7 @@ narrowed to `tests/data/multidex.apk`. The craft rewrites `const-wide/16 v1, #0`
 feeding `Double.valueOf(D)` into `const-wide/high16 v1, #0xc045` (-42.0). Both
 are 2 code units, so the craft is length-preserving. That call is folded into
 the next statement, so the decompiler is checked by value: the method's Java
-must carry `Double.valueOf(-42)`.
+must carry `Double.valueOf(-42.0)`.
 
 **The cross-view matrix: 10 mutants across the four readers, each built with its own `.so` md5 and run, each killed.** (The form's own 14-mutant matrix is separate, below.) The
 control `.so` (`7e7db7f4`) was asserted before the matrix and restored after it. That matrix was measured on the first-cut (unsigned-hex) build. Every reader it mutates is outside the smali arm, so the form change does not touch them. The cross-view tests themselves were re-run green on the shipped form.

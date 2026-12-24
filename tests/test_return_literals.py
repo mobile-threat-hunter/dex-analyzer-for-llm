@@ -117,13 +117,11 @@ def scanned():
                         elif bare:
                             violations.append(("F-raw-int", ml, s))
                     elif rt == "D":
-                        # double whole numbers legitimately print as `return 1;`
-                        # (valid via int->double widening); only flag a clearly
-                        # wrong huge raw-bit int.
+                        # a whole double has its point too (dexllm#118)
                         if "Double." in s or re.search(r"[.eE]", s):
                             found["D"] += 1
-                        elif bare and abs(int(bare.group(1))) > (1 << 31):
-                            violations.append(("D-raw-bits", ml, s))
+                        elif bare:
+                            violations.append(("D-raw-int", ml, s))
                     elif rt in ("I", "C"):
                         if bare:
                             found["int_num"] += 1

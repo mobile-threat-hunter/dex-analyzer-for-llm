@@ -7,8 +7,8 @@
 #include "writer.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -32,30 +32,6 @@ std::string_view StripClassDesc(std::string_view d) {
     return d;
 }
 
-// Beyond-DAD return-literal helpers. The Java float/double literal style mirrors
-// the EncodedValue IEEE754 formatter in core_ext (Float.NaN / %.9gf round-trip,
-// Double.NaN / %.17g) so static-field and method-return float/double rendering
-// agree. Used by visit_return when a F/D method returns the raw IEEE bits as an
-// integer constant.
-std::string FormatFloatLiteral(float f) {
-    if (std::isnan(f)) return "Float.NaN";
-    if (std::isinf(f)) {
-        return f > 0 ? "Float.POSITIVE_INFINITY" : "Float.NEGATIVE_INFINITY";
-    }
-    char buf[40];
-    std::snprintf(buf, sizeof(buf), "%.9gf", static_cast<double>(f));
-    return buf;
-}
-std::string FormatDoubleLiteral(double d) {
-    if (std::isnan(d)) return "Double.NaN";
-    if (std::isinf(d)) {
-        return d > 0 ? "Double.POSITIVE_INFINITY" : "Double.NEGATIVE_INFINITY";
-    }
-    char buf[48];
-    std::snprintf(buf, sizeof(buf), "%.17g", d);
-    return buf;
-}
-
 }  // namespace
 
 // ============================================================================
@@ -63,6 +39,38 @@ std::string FormatDoubleLiteral(double d) {
 // ============================================================================
 std::string FormatLongLiteral(int64_t value) {
     return std::to_string(value) + "L";
+}
+
+// ============================================================================
+// FormatFloatLiteral / FormatDoubleLiteral (dexllm#118 — see writer.h)
+// ============================================================================
+namespace {
+// `%.<precision>g`, except that a locale's decimal comma never gets in.
+template <typename T>
+std::string GeneralDigits(T value, int precision) {
+    char buf[48];
+    const auto r = std::to_chars(buf, buf + sizeof(buf), value,
+                                 std::chars_format::general, precision);
+    return std::string(buf, r.ptr);
+}
+}  // namespace
+
+std::string FormatFloatLiteral(float f) {
+    if (std::isnan(f)) return "Float.NaN";
+    if (std::isinf(f)) {
+        return f > 0 ? "Float.POSITIVE_INFINITY" : "Float.NEGATIVE_INFINITY";
+    }
+    return GeneralDigits(f, 9) + "f";
+}
+
+std::string FormatDoubleLiteral(double d) {
+    if (std::isnan(d)) return "Double.NaN";
+    if (std::isinf(d)) {
+        return d > 0 ? "Double.POSITIVE_INFINITY" : "Double.NEGATIVE_INFINITY";
+    }
+    std::string s = GeneralDigits(d, 17);
+    if (s.find_first_of(".e") == std::string::npos) s += ".0";
+    return s;
 }
 
 // ============================================================================
@@ -942,9 +950,7 @@ private:
             if (arg1 == lhs && lhs &&
                 BoolConversionAt(lhs->get_type(), bin) == BoolConversion::None) {
                 // post-inc/dec for ±1
-                auto* cst = dynamic_cast<Constant*>(arg2);
-                if (cst && (bin->op() == "+" || bin->op() == "-")
-                    && cst->get_int_value() == 1) {
+                if (StepsByOne(bin->op(), bin->get_type(), arg2)) {
                     write_ind_visit_end(lhs, std::string(bin->op()) + bin->op());
                     return;
                 }

@@ -120,12 +120,12 @@ _SHORT_CASES = [
         id="double-1byte",
     ),
     pytest.param(
-        0x11, b"\x59\x40", "100", ("8.1387433839428543e-320",), id="double-2byte"
+        0x11, b"\x59\x40", "100.0", ("8.1387433839428543e-320",), id="double-2byte"
     ),
     pytest.param(
         0x11,
         b"\x00\x59\x40",
-        "100",
+        "100.0",
         ("2.0835183062893707e-317",),
         id="double-3byte",
     ),
@@ -174,8 +174,8 @@ _SHORT_CASES = [
         ("3.2371181115518474e-319",),
         id="double-neginf",
     ),
-    # The float arm's `%.9gf` is the OTHER load-bearing half of that line and was
-    # guarded by nothing: an adversarial reviewer widened it to `%.17gf` and the
+    # The float's nine digits (`FormatFloatLiteral`) are the OTHER load-bearing half and
+    # were guarded by nothing: an adversarial reviewer widened them to 17 and the
     # WHOLE suite still passed, because every literal pinned above is exactly
     # representable and a short encoding puts few significant bits in the top
     # bytes, so the corpus population is biased the same way.  (The double arm was
@@ -350,7 +350,10 @@ def _render(vt: int, pay: bytes, *, justify: str) -> str:
         return f"{name}.NaN"
     if math.isinf(value):
         return f"{name}.{'POSITIVE' if value > 0 else 'NEGATIVE'}_INFINITY"
-    return (f"{value:.9g}{suffix}") if vt == 0x10 else f"{value:.17g}"
+    if vt == 0x10:
+        return f"{value:.9g}{suffix}"
+    text = f"{value:.17g}"
+    return text if set(text) & set(".e") else text + ".0"
 
 
 def test_every_short_encoded_corpus_value_matches_the_byte_level_oracle(

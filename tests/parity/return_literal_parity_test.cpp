@@ -121,7 +121,7 @@ int main() {
     {
         std::string t = TextOf({0x0019, 0xC000, RETURN_WIDE_V0}, "()D", 2, 50);
         std::string a = AstOf({0x0019, 0xC000, RETURN_WIDE_V0}, "()D", 2, 51);
-        check_contains("D -2.0 TEXT", t, "return -2;");
+        check_contains("D -2.0 TEXT", t, "return -2.0;");
         check_contains("D .double AST", a, "[\".double\", 0]");
         std::string tinf = TextOf({0x0019, 0xFFF0, RETURN_WIDE_V0}, "()D", 2, 52);
         check_contains("D -Inf TEXT", tinf, "return Double.NEGATIVE_INFINITY;");

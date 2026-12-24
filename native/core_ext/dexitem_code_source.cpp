@@ -239,24 +239,12 @@ EncodedValueText DecodeEncodedValueText(const U1*& p,
             // declared payload and no excess-byte clamp is needed.
             float f = static_cast<float>(
                 DecodeEncodedFloat(ReadIntLE(p, end, nbytes), nbytes));
-            if (std::isnan(f)) return {std::string("Float.NaN")};
-            if (std::isinf(f)) return {f > 0 ? std::string("Float.POSITIVE_INFINITY")
-                                             : std::string("Float.NEGATIVE_INFINITY")};
-            char buffer[40];
-            // %.9g is the round-trip precision for IEEE754 binary32.
-            std::snprintf(buffer, sizeof(buffer), "%.9gf", static_cast<double>(f));
-            return {std::string(buffer)};
+            return {dexkit::dad::FormatFloatLiteral(f)};
         }
         case 0x11: {  // DOUBLE — 64-bit IEEE754, "zero-extended to the right"
             // `nbytes` is 1..8 (the gate's 0x11 arm allows every value_arg).
             double d = DecodeEncodedDouble(ReadIntLE(p, end, nbytes), nbytes);
-            if (std::isnan(d)) return {std::string("Double.NaN")};
-            if (std::isinf(d)) return {d > 0 ? std::string("Double.POSITIVE_INFINITY")
-                                             : std::string("Double.NEGATIVE_INFINITY")};
-            char buffer[48];
-            // %.17g is the round-trip precision for IEEE754 binary64.
-            std::snprintf(buffer, sizeof(buffer), "%.17g", d);
-            return {std::string(buffer)};
+            return {dexkit::dad::FormatDoubleLiteral(d)};
         }
         // dexllm#71 — the four arms below index a table with the value they
         // just read, and used to do it WITHOUT a bound, on the grounds that
