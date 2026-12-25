@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Objective, reproducible benchmark: dexllm vs androguard.
 
-Both tools port the same androguard DAD decompiler, so this measures pure
-runtime cost (native C++ vs Python) and output parity, single-threaded, on
-the same APK / same methods / same machine.
+dexllm started as a port of androguard's DAD decompiler and corrects its output,
+so this measures the runtime of each and how far the output has moved from DAD,
+single-threaded, on the same APK / same methods / same machine.
 
 Usage:
     pip install -e ".[dev]"          # dexllm + androguard
@@ -266,8 +266,8 @@ print(
 )
 print(f"- class,  line-overlap   : **{cls_line:.1f}%**")
 print(
-    "\nResidual mismatches are semantic-equivalent (variable-name suffixes) or "
-    "cases where dexllm fixes an androguard bug — see CLAUDE.md."
+    "\nThis measures distance from DAD, not correctness: most mismatches are "
+    "cases where dexllm corrects DAD's output — see the README."
 )
 
 print(

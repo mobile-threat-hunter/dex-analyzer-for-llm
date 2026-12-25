@@ -12,13 +12,13 @@ parallel-safe — rather than Xposed module development.
 | | dexllm |
 |---|---|
 | Input | `.apk`/`.jar`/`.zip`, a bare `.dex`, or a disguised/extension-less container — identified by content (PK / `dex\n` magic), not filename; `identify()` probes without loading. Also from bytes the caller holds (`DexKit.from_bytes`, or an explicit `(name, bytes)` dex list via `DexKit.from_dex_images`), through the same verifier |
-| APK load | ~28 ms (lazy slicer parse + load-time structural verification — ~100× faster than androguard; multiple grows with APK size: Telegram's 39 k classes / 5 dex load in ~120 ms) |
-| Decompile | DAD-quality Java; 4.5× faster per-method than androguard |
+| APK load | ~36 ms for a 4 k-class app (lazy slicer parse + load-time structural verification — over 100× faster than androguard, whose load analyses the whole program) |
+| Decompile | Java from a DAD port corrected where DAD is wrong; one thread is 1.3× (method) to 2× (whole app) as fast as androguard, and threads scale it |
 | Multidex | first-wins duplicate-class resolution, deterministic — matches ART/AOSP, so a packer's class collisions decompile to the body that actually runs. When a dex is rejected the default still loads its siblings, which ART does not (it stops at the first `classesN.dex` it cannot open): `load_status()` says so, each row's `art_open` says what ART would open, and `mode="runtime"` loads exactly that |
 | Unpack workflow | `DexKit([dump, apk])` loads multiple sources with **priority by order** (decrypted dex first → first-wins makes it win, mirroring ART); `add_dumped_dexes()` is the re-analyze-after-dumping verb; `lenient=True` skips instruction-operand checks so a partially-decrypted dump still loads, and accepts a post-build string edit ART rejects (an unsorted string table, a stale UTF-16 length), saying so in `art_deviations` |
 | Memory | ~520 MB on a 39k-class app — embeddable in-process, no JVM |
 | Parallel | C++ releases the GIL → real multi-threaded decompile from one in-process instance |
-| Search | L1–L7 (name / string / annotation / super / API call-site / xref) — 3–6× faster than androguard |
+| Search | L1–L7 (name / string / annotation / super / API call-site / xref) — 5–17× faster than androguard |
 | C2 / IOC | `extract_iocs()` — static URL / IP / domain / email / onion extraction over the value-string feed (`list_value_strings()`: const-string + static `VALUE_STRING`, no identifier noise), **defang-aware** (`hxxp://`, `[.]`, `[at]`), public-suffix-validated, each tied to its referencing method (VirusTotal's contacted-addresses view, no execution) |
 | Content providers | `detect_content_providers()` — the `content://` provider URIs (SMS / contacts / call-log / calendar) the app references, matched against a bundled AOSP provider-URI dataset — the runtime-assembled surface `READ_SMS`/`READ_CONTACTS` gate, invisible to the annotation map |
 | Component subclasses | `find_component_subclasses()` — every declared class whose inheritance chain reaches one of the nine types an `AndroidManifest.xml` can name (Activity / Service / BroadcastReceiver / ContentProvider / Application / BackupAgent / Instrumentation / AppComponentFactory / the `ZygotePreload` interface), with the full chain — framework intermediates included (`MyTile → TileService → Service`), which no dex declares and a bundled AOSP-derived table supplies. The manifest's SUPERSET on purpose: abstract chain nodes, bundled library classes and anonymous receivers handed to `registerReceiver` are reported and annotated (`is_abstract`, `is_instantiable` — ART's own `Class.newInstance` predicate, public class + public no-arg constructor — and `constructed_in`), and a chain that leaves the loaded dexes at an unknown parent is `unresolved` rather than dropped |
@@ -167,14 +167,15 @@ cross-check.[^ann]
 
 **Validated:** clean corpus 0 false-reject · 29/29 C++ test suites · ASan corpus +
 malformed-dex fuzz **0 heap-overflow/UAF/SEGV** (the same fuzz segfaults 66/120
-with no structural verifier). The verifier adds ~58% to load time (still ~100×
+with no structural verifier). The verifier adds ~58% to load time (still over 100×
 faster than androguard); decompile throughput is unaffected. Full per-check
 breakdown: [docs/dexkit-vs-art-dex-handling.md](docs/dexkit-vs-art-dex-handling.md) §1.
 
 ## Benchmark vs androguard
 
-dexllm ports androguard's DAD decompiler to C++, so the comparison is pure runtime
-(native vs Python) and output parity, **single-threaded, same APK / same methods**.
+dexllm started as a C++ port of androguard's DAD decompiler and has since added the type
+inference, the checked statement layout and the nested classes DAD does not have, so the two no
+longer do the same work. The comparison is **single-threaded, same APK / same methods**.
 Reproduce with [`bench/bench_vs_androguard.py`](bench/bench_vs_androguard.py):
 
 ```bash
@@ -183,25 +184,29 @@ python bench/bench_vs_androguard.py /path/to/app.apk
 ```
 
 **APK:** `com.example.android.tvleanback.apk` — 4135 classes · 500-method decompile sample · single-threaded
-(Ryzen 9 9950X, Python 3.13):
+(Ryzen 9 9950X, Python 3.13, dexllm v0.39.0):
 
 | Operation | dexllm | androguard | speedup |
 |---|---|---|---|
-| APK load (incl. structural verification) | **27.8 ms** | 2.83 s | 102× |
-| Decompile — method (500) | **28.4 ms** | 128.9 ms | 4.5× |
-| └ per method | **0.06 ms** | 0.26 ms | 4.5× |
-| Decompile — whole class (200) | **77.6 ms** | 368.7 ms | 4.8× |
-| └ per class | **0.39 ms** | 1.84 ms | 4.8× |
-| search: class name `contains "Activity"` | **0.59 ms** | 1.55 ms | 3× |
-| search: methods using string `"http"` | **1.95 ms** | 8.28 ms | 4× |
-| search: call sites of `Log.d` | **0.27 ms** | 1.22 ms | 5× |
+| APK load (incl. structural verification) | **36 ms** | 7.29 s | >100× |
+| Decompile — method (500) | **124 ms** | 157 ms | 1.3× |
+| Decompile — whole class (200) | **455 ms** | 714 ms | 1.6× |
+| Decompile — whole app (4135 classes) | **9.9 s** | 20.5 s | 2.1× |
+| search: class name `contains "Activity"` | **0.42 ms** | 1.91 ms | 5× |
+| search: methods using string `"http"` | **0.80 ms** | 13.3 ms | 17× |
+| search: call sites of `Log.d` | **0.27 ms** | 2.51 ms | 9× |
 
-**Java decompile output parity vs androguard** (indent-normalized):
-method byte-identical **92.4%** (462/500) · whole-class byte-identical **56.5%** · whole-class
-line-overlap **94.0%**. (Byte-identical at class scale is strict — one differing line fails the
-whole class; line-overlap is the fairer "how close" measure.) Residual mismatches are
-semantic-equivalent (variable-name suffixes) or cases where dexllm emits spec-correct Java that
-androguard gets wrong:
+Each time is the best of many runs with the two tools taking turns, on a machine that was busy with
+other work: read the ratio, not the milliseconds. Earlier versions of this page said 4.5× per
+method. That was measured in June 2026, before the passes that correct DAD's output existed; they
+cost time (v0.39.0 takes about 2.3× as long per method as v0.20.0).
+
+**Java decompile output vs androguard** (indent-normalized): method byte-identical **56.2%**
+(281/500) · whole-class byte-identical **13.5%** (27/200) · whole-class line-overlap **85.5%**.
+This measures how far dexllm has moved from DAD, not how correct either is: the numbers were
+92.4% / 56.5% / 94.0% for the early port, and what changed since is mostly corrections, such as
+types javac accepts, labeled jumps, statements DAD drops, nested and anonymous classes in place.
+Some of the differences in detail:
 
 - **Unicode strings/identifiers** — dexllm decodes dex MUTF-8 to the exact UTF-16 code units
   ART builds in a `mirror::String` (decoder ported 1:1 from `art/libdexfile/dex/utf-inl.h`). In a
@@ -250,29 +255,10 @@ androguard gets wrong:
 
 **Parallel decompile** — dexllm releases the GIL in `decompile_*`, so threads give real
 parallelism on one shared instance; androguard cannot use threads at all (GIL + non-thread-safe
-analysis). Full-APK decompile of the same 4135 classes:
-
-| dexllm | wall | speedup |
-|---|---|---|
-| sequential (1 thread) | 1.85 s | 1.0× |
-| 32 threads (shared instance) | **188 ms** | **9.9×** |
-
-Speedup is workload-dependent. Here it peaks at **~10.5× near the 16 physical cores** (Ryzen 9
-9950X is 16C/32T); the 32 logical (SMT) threads regress slightly to ~9.9× from scheduler
-contention, so `bench_vs_androguard.py` (which uses `os.cpu_count()` = 32) reports the 32-thread
-figure above. On a 39k-class app the speedup drops to ~3× because returning hundreds of MB of
-decompiled text becomes GIL-bound. The APK-load gap instead widens with size: that 39k-class /
-5-dex app loads in ~120 ms (lazy slicer parse + linear structural verification) versus
-androguard's multi-second whole-program analysis.
-
-**Each tool at its realistic max** — dexllm parallel (32 threads) vs androguard single-threaded
-(its *only* mode), full-APK decompile, end-to-end:
-
-| stage | dexllm (parallel) | androguard (single) | speedup |
-|---|---|---|---|
-| APK load (incl. structural verification) | 27.8 ms | 2.78 s | 100× |
-| full decompile (4135 classes) | **188 ms** | 9.91 s | 53× |
-| **END-TO-END** | **0.22 s** | 12.69 s | **59×** |
+analysis). In June 2026 an early version decompiled these 4135 classes **~10× faster on 16 cores**
+than on one thread; the 32 logical (SMT) threads were slightly slower than that. This has not been
+measured again since. The speedup depends on the workload: on a 39k-class app it was ~3×, because
+returning hundreds of MB of decompiled text is bound by the GIL.
 
 ## Repository layout
 

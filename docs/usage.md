@@ -9,7 +9,7 @@ Adds capabilities that upstream DexKit doesn't expose, oriented for **security a
 - **Capability / permission summary** — API → category aggregation (LOCATION, CRYPTO, REFLECTION, …)
 - **Intra-method dataflow** — track ConstString / NewInstance / argument origin per call site
 - **Smali rendering** — baksmali-style, no JVM needed
-- **Java decompiler** — full DAD-aligned C++ port in `dad_cpp/`: `decompile_method`, `decompile_class`, and `decompile_method_ast` (the complete androguard `dast.py` nested AST). ~92% byte / ~98% line parity vs androguard DAD, 0-crash on a 22-APK / 443k-method corpus, and ~4.5× faster per method than androguard (see [comparison](#performance)).
+- **Java decompiler** — full DAD-aligned C++ port in `dad_cpp/`: `decompile_method`, `decompile_class`, and `decompile_method_ast` (the complete androguard `dast.py` nested AST). 0-crash on a 22-APK / 443k-method corpus, corrected where DAD's output is wrong, and faster than androguard (see [comparison](#performance)).
 - **LLM backends** — a shared tool catalog (`dexllm.tools`) exposed via an MCP stdio server and a FastAPI/SSE web backend.
 
 > **Looking for the flat reference?** [docs/api.md](api.md) lists every method
@@ -1206,6 +1206,10 @@ Python ↔ C++ marshalling overhead stays under 1 ms per call.
 <a name="performance"></a>
 ### vs androguard (decompile, Telegram 12.7.3 — 39,146 classes)
 
+Measured in June 2026 with an early version, and not since: the decompiler does more work today
+(see the [README benchmark](../README.md#benchmark-vs-androguard) for current figures), so expect
+the decompile times to be higher now.
+
 | | dexllm (C++) | androguard (Python) |
 |---|---|---|
 | APK load (incl. structural verification) | **~120 ms** | 28.8 s |
@@ -1214,7 +1218,7 @@ Python ↔ C++ marshalling overhead stays under 1 ms per call.
 | Peak RSS | **523 MB** | — |
 | Crashes | 0 | — |
 
-Per-method decompile is ~4.5× faster than androguard; APK load is ~100× faster (lazy slicer parse + load-time structural verification), and the gap grows with APK size — this 39k-class app loads ~240× faster than androguard's 28.8 s. On this heavy app the parallel decompile speedup is ~3× — returning hundreds of MB of decompiled text is GIL-bound, so small/medium APKs scale higher (~10× on tvleanback). Search (L1–L7) is 3–6× faster than androguard's scan.
+This app loaded ~240× faster than androguard's 28.8 s. The parallel decompile speedup was ~3×: returning hundreds of MB of decompiled text is GIL-bound, so small and medium APKs scale higher (~10× on tvleanback).
 
 Reproduce the androguard comparison on any APK: [`bench/bench_vs_androguard.py`](../bench/bench_vs_androguard.py) (`pip install -e ".[dev]"`, then `python bench/bench_vs_androguard.py app.apk`). It prints a paste-ready table of load / decompile / search timings plus byte-parity.
 
